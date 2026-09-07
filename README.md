@@ -76,6 +76,7 @@ Have a look here for an Integration with Astro: https://github.com/Krutsch/astro
 - `getLibrary()` initializes the DOM and imports `hydro-js`. Repeated calls reuse the current DOM, so split SSR chunks can call it safely.
 - Pass renderer options to the first `getLibrary(options)` call. Renderer configuration is locked after Hydro initializes.
 - Use `withServerDOM(options, callback)` for request rendering. It queues overlapping sessions, resets one Hydro-bound DOM between requests, and restores previous globals even when rendering fails.
+- Server renders created through Hydro's `render()` are disposed before the next session resets the DOM. Keep application-owned timers, listeners, and other resources in the request callback's own cleanup path.
 - The callback context is the authoritative request interface: use `context.serializeRoot()` and `context.serialize(element)` so serialization stays bound to that session's DOM. Top-level serializers remain compatibility helpers for the active global DOM.
 - `renderRootToString()` serializes the document's `<head>` and `<body>` content.
 - `renderToString(element)` serializes an element's child HTML. Wrap content in a container when you need a specific root element in the output.

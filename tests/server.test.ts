@@ -150,6 +150,26 @@ describe("server integration", () => {
     });
   });
 
+  it("disposes server renders and clears document-scoped state", async () => {
+    const server = await loadServer();
+    let cleanups = 0;
+
+    await server.withServerDOM({}, ({ document, window, library }) => {
+      document.documentElement.setAttribute("data-request", "first");
+      window.sessionStorage.setItem("request", "first");
+      const node = library.html`<p>First request</p>`;
+      library.onCleanup(() => cleanups++, node);
+      library.render(node, document.body, false);
+    });
+
+    await server.withServerDOM({}, ({ document, window }) => {
+      expect(document.documentElement.hasAttribute("data-request")).toBe(false);
+      expect(window.sessionStorage.getItem("request")).toBeNull();
+    });
+
+    expect(cleanups).toBe(1);
+  });
+
   it("serializes through the session window held by its context", async () => {
     const server = await loadServer();
     server.setRenderer("jsdom");

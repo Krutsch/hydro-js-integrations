@@ -125,6 +125,7 @@ function resetServerDOM(library: typeof import("hydro-js")) {
     window: serverWindow,
     document: serverWindow.document,
   });
+  library.disposeServerRenders();
   for (const key of Object.keys(library.hydro)) {
     if (!key.startsWith("hydrot")) library.hydro[key] = null;
   }
@@ -133,8 +134,21 @@ function resetServerDOM(library: typeof import("hydro-js")) {
   library.setInsertDiffing(false);
   library.setShouldSetReactivity(true);
   library.setIgnoreIsConnected(false);
-  serverWindow.document.documentElement.innerHTML =
-    "<head></head><body></body>";
+  const root = serverWindow.document.documentElement;
+  root.replaceChildren(
+    serverWindow.document.createElement("head"),
+    serverWindow.document.createElement("body"),
+  );
+  for (const attribute of root.getAttributeNames()) {
+    root.removeAttribute(attribute);
+  }
+  for (const storageName of ["localStorage", "sessionStorage"] as const) {
+    try {
+      serverWindow[storageName].clear();
+    } catch {
+      // Some DOM implementations reject storage access for opaque origins.
+    }
+  }
 }
 
 function serializeRootInWindow(serverWindow: typeof globalThis.window) {
