@@ -78,6 +78,20 @@ describe("vite integration", () => {
     );
   });
 
+  it("rewrites SSR imports through the built package entry point", async () => {
+    const { default: builtHydroJS } = await import("../dist/vite.js");
+    const output = await transform(
+      builtHydroJS(),
+      `${JSX_TOKEN}\nimport { reactive as signal } from "hydro-js";\nexport const view = <div />;`,
+      { ssr: true },
+    );
+
+    expect(output?.code).not.toContain('from "hydro-js"');
+    expect(output?.code).toContain(
+      "const { h, reactive: signal } = await getLibrary();",
+    );
+  });
+
   it("does not duplicate an explicit h import in SSR output", async () => {
     const output = await transform(
       hydroJS(),

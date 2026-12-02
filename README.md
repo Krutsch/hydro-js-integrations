@@ -76,6 +76,7 @@ Have a look here for an Integration with Astro: https://github.com/Krutsch/astro
 - `getLibrary()` initializes the DOM and imports `hydro-js`. Repeated calls reuse the current DOM, so split SSR chunks can call it safely.
 - Pass renderer options to the first `getLibrary(options)` call. Renderer configuration is locked after Hydro initializes.
 - Use `withServerDOM(options, callback)` for request rendering. It queues overlapping sessions, resets one Hydro-bound DOM between requests, and restores previous globals even when rendering fails.
+- Session resets clear the renderer's entire cookie jar, including HTTP-only and path-scoped cookies. A jsdom cookie jar supplied in renderer options must not be shared with other consumers.
 - Server renders created through Hydro's `render()` are disposed before the next session resets the DOM. Keep application-owned timers, listeners, and other resources in the request callback's own cleanup path.
 - The callback context is the authoritative request interface: use `context.serializeRoot()` and `context.serialize(element)` so serialization stays bound to that session's DOM. Top-level serializers remain compatibility helpers for the active global DOM.
 - `renderRootToString()` serializes the document's `<head>` and `<body>` content.
@@ -307,7 +308,7 @@ Create a component (same pattern as the other integrations):
 > components/counter.ts
 
 ```js
-export default function Counter(html, reactive) {
+export function createCounter(html, reactive) {
   const count = reactive(0);
 
   return html`
@@ -364,9 +365,9 @@ Use it in a route – SSR happens at module level via the helper:
 ```jsx
 import HydroIsland from "../islands/HydroIsland.tsx";
 import { hydro, renderToString } from "../utils/hydro-ssr.ts";
-import Counter from "../components/counter.ts";
+import { createCounter } from "../components/counter.ts";
 
-const counterHtml = renderToString(Counter(hydro.html, hydro.reactive));
+const counterHtml = renderToString(createCounter(hydro.html, hydro.reactive));
 
 export default function Home() {
   return <HydroIsland component="counter" ssrHtml={counterHtml} />;

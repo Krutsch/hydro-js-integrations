@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createRenderer } from "./renderer.js";
+import { createRenderer, type RendererSession } from "./renderer.js";
 import type { Window } from "happy-dom";
 import type { JSDOM } from "jsdom";
 
 export type Renderer = "happy-dom" | "jsdom";
 export type RendererOptions =
-  ConstructorParameters<typeof Window>[0] | ConstructorParameters<typeof JSDOM>;
+  | ConstructorParameters<typeof Window>[0]
+  | ConstructorParameters<typeof JSDOM>;
 
 export type ServerDOMOptions =
   | {
@@ -28,6 +29,9 @@ let renderer: Renderer = "happy-dom";
 let activeRenderer: Renderer | undefined;
 let serverDOMQueue = Promise.resolve();
 let serverWindow: typeof globalThis.window | undefined;
+let serverSession: RendererSession | undefined;
+let initializingRenderer: Renderer | undefined;
+let initialization: Promise<void> | undefined;
 let libraryPromise: Promise<typeof import("hydro-js")> | undefined;
 const serverDOMSession = new AsyncLocalStorage<{ active: boolean }>();
 
@@ -41,6 +45,14 @@ async function setRendererInternal(
   engine: Renderer = renderer,
   options?: RendererOptions,
 ) {
+  if (initialization) {
+    if (initializingRenderer !== engine || options !== undefined) {
+      throw new Error(
+        `Server DOM already initializing with ${initializingRenderer}; renderer and options cannot change`,
+      );
+    }
+    await initialization;
+  }
   if (serverWindow) {
     if (activeRenderer !== engine || options !== undefined) {
       throw new Error(
@@ -54,16 +66,26 @@ async function setRendererInternal(
     return;
   }
 
-  const session = await createRenderer(engine, options);
-  await session.ready;
+  initializingRenderer = engine;
+  initialization = (async () => {
+    const session = await createRenderer(engine, options);
+    await session.ready;
 
-  renderer = engine;
-  activeRenderer = engine;
-  serverWindow = session.window;
+    renderer = engine;
+    activeRenderer = engine;
+    serverWindow = session.window;
+    serverSession = session;
+  })();
+  try {
+    await initialization;
+  } finally {
+    initialization = undefined;
+    initializingRenderer = undefined;
+  }
 
   Object.assign(globalThis, {
     window: serverWindow,
-    document: serverWindow.document,
+    document: serverWindow!.document,
   });
 }
 
@@ -84,7 +106,7 @@ function withServerDOM<T>(
     try {
       await setRendererInternal(engine, options.rendererOptions);
       const library = await getLibrary();
-      resetServerDOM(library);
+      await resetServerDOM(library);
       const session = { active: true };
       const sessionWindow = serverWindow!;
       try {
@@ -101,13 +123,15 @@ function withServerDOM<T>(
         session.active = false;
       }
     } finally {
-      if (libraryPromise) resetServerDOM(await libraryPromise);
+      try {
+        if (libraryPromise) await resetServerDOM(await libraryPromise);
+      } finally {
+        if (hadWindow) globalThis.window = previousWindow;
+        else delete (globalThis as { window?: unknown }).window;
 
-      if (hadWindow) globalThis.window = previousWindow;
-      else delete (globalThis as { window?: unknown }).window;
-
-      if (hadDocument) globalThis.document = previousDocument;
-      else delete (globalThis as { document?: unknown }).document;
+        if (hadDocument) globalThis.document = previousDocument;
+        else delete (globalThis as { document?: unknown }).document;
+      }
     }
   };
 
@@ -119,7 +143,7 @@ function withServerDOM<T>(
   return result;
 }
 
-function resetServerDOM(library: typeof import("hydro-js")) {
+async function resetServerDOM(library: typeof import("hydro-js")) {
   if (!serverWindow) return;
   Object.assign(globalThis, {
     window: serverWindow,
@@ -149,6 +173,7 @@ function resetServerDOM(library: typeof import("hydro-js")) {
       // Some DOM implementations reject storage access for opaque origins.
     }
   }
+  await serverSession!.clearCookies();
 }
 
 function serializeRootInWindow(serverWindow: typeof globalThis.window) {
@@ -196,8 +221,9 @@ function renderToString(elem: Element) {
 }
 
 function setRenderer(newRenderer: Renderer) {
-  if (serverWindow && newRenderer !== activeRenderer) {
-    throw new Error(`Server DOM renderer is locked to ${activeRenderer}`);
+  const lockedRenderer = activeRenderer ?? initializingRenderer;
+  if (lockedRenderer && newRenderer !== lockedRenderer) {
+    throw new Error(`Server DOM renderer is locked to ${lockedRenderer}`);
   }
   renderer = newRenderer;
 }

@@ -4,6 +4,9 @@ let renderer = "happy-dom";
 let activeRenderer;
 let serverDOMQueue = Promise.resolve();
 let serverWindow;
+let serverSession;
+let initializingRenderer;
+let initialization;
 let libraryPromise;
 const serverDOMSession = new AsyncLocalStorage();
 async function getLibrary(options) {
@@ -11,6 +14,12 @@ async function getLibrary(options) {
     return (libraryPromise ??= import("hydro-js"));
 }
 async function setRendererInternal(engine = renderer, options) {
+    if (initialization) {
+        if (initializingRenderer !== engine || options !== undefined) {
+            throw new Error(`Server DOM already initializing with ${initializingRenderer}; renderer and options cannot change`);
+        }
+        await initialization;
+    }
     if (serverWindow) {
         if (activeRenderer !== engine || options !== undefined) {
             throw new Error(`Server DOM already initialized with ${activeRenderer}; renderer and options cannot change`);
@@ -21,11 +30,22 @@ async function setRendererInternal(engine = renderer, options) {
         });
         return;
     }
-    const session = await createRenderer(engine, options);
-    await session.ready;
-    renderer = engine;
-    activeRenderer = engine;
-    serverWindow = session.window;
+    initializingRenderer = engine;
+    initialization = (async () => {
+        const session = await createRenderer(engine, options);
+        await session.ready;
+        renderer = engine;
+        activeRenderer = engine;
+        serverWindow = session.window;
+        serverSession = session;
+    })();
+    try {
+        await initialization;
+    }
+    finally {
+        initialization = undefined;
+        initializingRenderer = undefined;
+    }
     Object.assign(globalThis, {
         window: serverWindow,
         document: serverWindow.document,
@@ -44,7 +64,7 @@ function withServerDOM(options, callback) {
         try {
             await setRendererInternal(engine, options.rendererOptions);
             const library = await getLibrary();
-            resetServerDOM(library);
+            await resetServerDOM(library);
             const session = { active: true };
             const sessionWindow = serverWindow;
             try {
@@ -61,23 +81,27 @@ function withServerDOM(options, callback) {
             }
         }
         finally {
-            if (libraryPromise)
-                resetServerDOM(await libraryPromise);
-            if (hadWindow)
-                globalThis.window = previousWindow;
-            else
-                delete globalThis.window;
-            if (hadDocument)
-                globalThis.document = previousDocument;
-            else
-                delete globalThis.document;
+            try {
+                if (libraryPromise)
+                    await resetServerDOM(await libraryPromise);
+            }
+            finally {
+                if (hadWindow)
+                    globalThis.window = previousWindow;
+                else
+                    delete globalThis.window;
+                if (hadDocument)
+                    globalThis.document = previousDocument;
+                else
+                    delete globalThis.document;
+            }
         }
     };
     const result = serverDOMQueue.then(run, run);
     serverDOMQueue = result.then(() => undefined, () => undefined);
     return result;
 }
-function resetServerDOM(library) {
+async function resetServerDOM(library) {
     if (!serverWindow)
         return;
     Object.assign(globalThis, {
@@ -107,6 +131,7 @@ function resetServerDOM(library) {
             // Some DOM implementations reject storage access for opaque origins.
         }
     }
+    await serverSession.clearCookies();
 }
 function serializeRootInWindow(serverWindow) {
     return (serverWindow.document.documentElement.getHTML?.({
@@ -133,8 +158,9 @@ function renderToString(elem) {
     return serializeInWindow(elem, globalThis.window);
 }
 function setRenderer(newRenderer) {
-    if (serverWindow && newRenderer !== activeRenderer) {
-        throw new Error(`Server DOM renderer is locked to ${activeRenderer}`);
+    const lockedRenderer = activeRenderer ?? initializingRenderer;
+    if (lockedRenderer && newRenderer !== lockedRenderer) {
+        throw new Error(`Server DOM renderer is locked to ${lockedRenderer}`);
     }
     renderer = newRenderer;
 }

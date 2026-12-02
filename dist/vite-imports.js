@@ -5,23 +5,23 @@ export async function parseModuleImports(code) {
     const named = [];
     const unsupported = [];
     for (const specifier of imports) {
-        if (specifier.d !== -1 || !specifier.n)
+        if (specifier.type !== "static" || !specifier.specifier)
             continue;
-        const statement = code.slice(specifier.ss, specifier.se);
+        const statement = code.slice(specifier.importStart, specifier.importEnd);
         const parsed = parseNamedImport(statement, specifier);
         if (parsed.kind === "named") {
             named.push({
-                start: specifier.ss,
-                end: withSemicolon(code, specifier.se),
-                source: specifier.n,
+                start: specifier.importStart,
+                end: withSemicolon(code, specifier.importEnd),
+                source: specifier.specifier,
                 bindings: parsed.bindings,
             });
         }
         else {
             unsupported.push({
-                start: specifier.ss,
-                end: withSemicolon(code, specifier.se),
-                source: specifier.n,
+                start: specifier.importStart,
+                end: withSemicolon(code, specifier.importEnd),
+                source: specifier.specifier,
                 reason: parsed.reason,
                 typeOnly: parsed.typeOnly,
             });
@@ -30,7 +30,7 @@ export async function parseModuleImports(code) {
     return { named, unsupported };
 }
 function parseNamedImport(statement, specifier) {
-    const beforeSource = statement.slice(0, specifier.s - specifier.ss);
+    const beforeSource = statement.slice(0, specifier.start - specifier.importStart);
     const cleaned = stripComments(beforeSource);
     const openBrace = cleaned.indexOf("{");
     if (openBrace === -1) {

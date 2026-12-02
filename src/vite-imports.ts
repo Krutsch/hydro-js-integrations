@@ -1,4 +1,4 @@
-import { init, parse, type ImportSpecifier } from "es-module-lexer";
+import { init, parse, type StaticImport } from "es-module-lexer";
 
 export type ImportBinding = {
   imported: string;
@@ -33,23 +33,23 @@ export async function parseModuleImports(code: string): Promise<ModuleImports> {
   const unsupported: UnsupportedImport[] = [];
 
   for (const specifier of imports) {
-    if (specifier.d !== -1 || !specifier.n) continue;
+    if (specifier.type !== "static" || !specifier.specifier) continue;
 
-    const statement = code.slice(specifier.ss, specifier.se);
+    const statement = code.slice(specifier.importStart, specifier.importEnd);
     const parsed = parseNamedImport(statement, specifier);
 
     if (parsed.kind === "named") {
       named.push({
-        start: specifier.ss,
-        end: withSemicolon(code, specifier.se),
-        source: specifier.n,
+        start: specifier.importStart,
+        end: withSemicolon(code, specifier.importEnd),
+        source: specifier.specifier,
         bindings: parsed.bindings,
       });
     } else {
       unsupported.push({
-        start: specifier.ss,
-        end: withSemicolon(code, specifier.se),
-        source: specifier.n,
+        start: specifier.importStart,
+        end: withSemicolon(code, specifier.importEnd),
+        source: specifier.specifier,
         reason: parsed.reason,
         typeOnly: parsed.typeOnly,
       });
@@ -69,9 +69,12 @@ type ParsedImport =
 
 function parseNamedImport(
   statement: string,
-  specifier: ImportSpecifier,
+  specifier: StaticImport,
 ): ParsedImport {
-  const beforeSource = statement.slice(0, specifier.s - specifier.ss);
+  const beforeSource = statement.slice(
+    0,
+    specifier.start - specifier.importStart,
+  );
   const cleaned = stripComments(beforeSource);
   const openBrace = cleaned.indexOf("{");
 

@@ -1,6 +1,6 @@
 {
   "name": "hydro-js-integrations",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Integrations for Vite and Astro and more TBC",
   "type": "module",
   "exports": {
@@ -32,6 +32,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "prepack": "npm run build",
     "test": "vitest",
     "test:ci": "vitest --run",
     "typecheck": "tsc --noEmit"
@@ -57,18 +58,18 @@
   "homepage": "https://github.com/Krutsch/hydro-js-integrations#readme",
   "devDependencies": {
     "@types/jsdom": "^30.0.0",
-    "@types/node": "^26.5.0",
-    "astro": "^7.3.1",
-    "hydro-js": "^1.10.1",
+    "@types/node": "^26.6.11",
+    "astro": "^7.4.14",
+    "hydro-js": "^1.10.3",
     "typescript": "^7.0.2",
-    "vite": "^8.2.2",
-    "vitest": "^4.1.10"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
-    "es-module-lexer": "^2.3.1",
-    "happy-dom": "^20.14.0",
-    "jsdom": "^30.0.1",
-    "magic-string": "^1.2.3"
+    "es-module-lexer": "^3.0.5",
+    "happy-dom": "^21.0.4",
+    "jsdom": "^31.0.1",
+    "magic-string": "^1.4.5"
   },
   "allowScripts": {
     "esbuild": true

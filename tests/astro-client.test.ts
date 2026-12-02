@@ -1,17 +1,6 @@
 import { Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-declare module "happy-dom" {
-  interface Window {
-    requestIdleCallback: (
-      callback: (deadline: {
-        didTimeout: boolean;
-        timeRemaining: () => number;
-      }) => void,
-    ) => number;
-  }
-}
-
 function clearDomGlobals() {
   for (const key of [
     "window",
@@ -34,19 +23,6 @@ async function loadHydrator() {
   const domWindow = new Window() as any;
   domWindow.document.write("");
   await domWindow.happyDOM.waitUntilComplete();
-
-  Object.defineProperty(domWindow, "request" + "IdleCallback", {
-    value: (
-      callback: (deadline: {
-        didTimeout: boolean;
-        timeRemaining: () => number;
-      }) => void,
-    ) => {
-      callback({ didTimeout: false, timeRemaining: () => 50 });
-      return 1;
-    },
-    writable: true,
-  });
 
   Object.assign(globalThis, {
     window: domWindow,
@@ -183,6 +159,7 @@ describe("Astro client hydrator", () => {
     host.setAttribute("ssr", "");
 
     await createHydrator(host)(createComponent("Client"), {}, {});
+    expect(host.querySelector('[data-client="Client"]')).not.toBeNull();
     host.dispatchEvent(new Event("astro:unmount"));
 
     expect(host.querySelector('[data-client="Client"]')).toBeNull();

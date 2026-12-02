@@ -19,7 +19,7 @@ export default (element) => async (Component, props, { default: children, ...slo
     });
     let unmount;
     if (place) {
-        unmount = render(node, place);
+        unmount = render(node, place, false);
     }
     else {
         const span = document.createElement("span");
@@ -27,7 +27,7 @@ export default (element) => async (Component, props, { default: children, ...slo
         const children = Array.from(element.childNodes);
         element.appendChild(span);
         span.append(...children);
-        unmount = render(node, span);
+        unmount = render(node, span, false);
     }
     elementMap.set(element, node);
     element.addEventListener("astro:unmount", () => unmount(), {

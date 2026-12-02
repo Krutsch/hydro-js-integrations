@@ -29,14 +29,14 @@ export default (element: HTMLElement) =>
     let unmount: ReturnType<typeof render>;
 
     if (place) {
-      unmount = render(node, place);
+      unmount = render(node, place, false);
     } else {
       const span = document.createElement("span");
       span.style.display = "contents";
       const children = Array.from(element.childNodes);
       element.appendChild(span);
       span.append(...children);
-      unmount = render(node, span);
+      unmount = render(node, span, false);
     }
 
     elementMap.set(element, node);

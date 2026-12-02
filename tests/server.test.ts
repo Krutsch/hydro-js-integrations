@@ -90,10 +90,8 @@ describe("server integration", () => {
 
   it("isolates overlapping server DOM sessions", async () => {
     const server = await loadServer();
-    let releaseFirst!: () => void;
-    const firstCanFinish = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
+    const { promise: firstCanFinish, resolve: releaseFirst } =
+      Promise.withResolvers<void>();
     const order: string[] = [];
 
     const first = server.withServerDOM(
@@ -170,6 +168,111 @@ describe("server integration", () => {
     expect(cleanups).toBe(1);
   });
 
+  it.each(["happy-dom", "jsdom"] as const)(
+    "clears cookies between %s server sessions",
+    async (renderer) => {
+      const server = await loadServer();
+      const options: import("../src/server").ServerDOMOptions =
+        renderer === "happy-dom"
+          ? { renderer, rendererOptions: { url: "https://example.test/" } }
+          : {
+              renderer,
+              rendererOptions: ["", { url: "https://example.test/" }],
+            };
+
+      await server.withServerDOM(options, ({ document }) => {
+        document.cookie = "request=first; Path=/";
+        document.cookie = "scoped=first; Path=/private";
+        expect(document.cookie).toBe("request=first");
+      });
+
+      await server.withServerDOM({}, ({ document, window }) => {
+        expect(document.cookie).toBe("");
+        window.history.replaceState(null, "", "/private");
+        expect(document.cookie).toBe("");
+      });
+    },
+  );
+
+  it("clears happy-dom HTTP-only cookies", async () => {
+    const server = await loadServer();
+    const { default: WindowBrowserContext } =
+      await import("happy-dom/lib/window/WindowBrowserContext.js");
+    let cookieContainer: NonNullable<
+      ReturnType<InstanceType<typeof WindowBrowserContext>["getBrowserContext"]>
+    >["cookieContainer"];
+
+    await server.withServerDOM(
+      { rendererOptions: { url: "https://example.test/" } },
+      ({ window }) => {
+        const context = new WindowBrowserContext(
+          window as unknown as import("happy-dom").Window,
+        ).getBrowserContext();
+        if (!context) throw new Error("Happy DOM browser context unavailable");
+        cookieContainer = context.cookieContainer;
+        cookieContainer.addCookies([
+          {
+            key: "secret",
+            value: "first",
+            httpOnly: true,
+            path: "/private",
+            originURL: new window.URL("https://example.test/"),
+          },
+        ]);
+        expect(cookieContainer.getCookies()).toHaveLength(1);
+      },
+    );
+
+    expect(cookieContainer!.getCookies()).toHaveLength(0);
+  });
+
+  it("clears a supplied jsdom cookie jar, including HTTP-only cookies", async () => {
+    const server = await loadServer();
+    const { CookieJar } = await import("jsdom");
+    const cookieJar = new CookieJar();
+
+    await server.withServerDOM(
+      {
+        renderer: "jsdom",
+        rendererOptions: ["", { url: "https://example.test/", cookieJar }],
+      },
+      () => {
+        cookieJar.setCookieSync(
+          "secret=first; HttpOnly; Path=/private",
+          "https://example.test/private",
+        );
+        expect(
+          cookieJar.getCookiesSync("https://example.test/private"),
+        ).toHaveLength(1);
+      },
+    );
+
+    expect(
+      cookieJar.getCookiesSync("https://example.test/private"),
+    ).toHaveLength(0);
+  });
+
+  it("restores globals when cookie cleanup fails", async () => {
+    const server = await loadServer();
+    const { CookieJar } = await import("jsdom");
+    const cookieJar = new CookieJar();
+    vi.spyOn(cookieJar, "removeAllCookies")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("cookie cleanup failed"));
+
+    await expect(
+      server.withServerDOM(
+        {
+          renderer: "jsdom",
+          rendererOptions: ["", { url: "https://example.test/", cookieJar }],
+        },
+        () => undefined,
+      ),
+    ).rejects.toThrow("cookie cleanup failed");
+    expect("window" in globalThis).toBe(false);
+    expect("document" in globalThis).toBe(false);
+  });
+
   it("serializes through the session window held by its context", async () => {
     const server = await loadServer();
     server.setRenderer("jsdom");
@@ -202,6 +305,37 @@ describe("server integration", () => {
     await expect(
       server.withServerDOM({ renderer: "jsdom" }, () => undefined),
     ).rejects.toThrow("Server DOM already initialized with happy-dom");
+  });
+
+  it("locks renderer options during concurrent initialization", async () => {
+    const server = await loadServer();
+    const first = server.getLibrary({ url: "https://first.example/" });
+    const conflict = server.getLibrary({ url: "https://second.example/" });
+    const repeated = server.getLibrary();
+
+    expect(() => server.setRenderer("jsdom")).toThrow(
+      "Server DOM renderer is locked to happy-dom",
+    );
+    await expect(conflict).rejects.toThrow("Server DOM already initializing");
+    const [library, reusedLibrary] = await Promise.all([first, repeated]);
+    expect(reusedLibrary).toBe(library);
+    expect(window.location.href).toBe("https://first.example/");
+    expect(library.html`<div data-initialization-check></div>`).toBeInstanceOf(
+      window.HTMLElement,
+    );
+  });
+
+  it("allows retrying after renderer initialization fails", async () => {
+    const server = await loadServer();
+    server.setRenderer("jsdom");
+
+    await expect(
+      server.getLibrary(["", { url: "not a URL" }]),
+    ).rejects.toThrow();
+    await expect(
+      server.getLibrary(["", { url: "https://retry.example/" }]),
+    ).resolves.toBeDefined();
+    expect(window.location.href).toBe("https://retry.example/");
   });
 
   it("rejects nested sessions instead of deadlocking", async () => {
