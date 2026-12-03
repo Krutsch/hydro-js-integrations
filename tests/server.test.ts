@@ -169,6 +169,49 @@ describe("server integration", () => {
   });
 
   it.each(["happy-dom", "jsdom"] as const)(
+    "disposes detached renders and ignores stale request promises in %s",
+    async (renderer) => {
+      const server = await loadServer();
+      const stale = Promise.withResolvers<string>();
+      const rejected = Promise.withResolvers<string>();
+      const cleanup = vi.fn();
+      const reportError = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      try {
+        await server.withServerDOM({ renderer }, ({ document, library }) => {
+          const { hydro, onCleanup, render } = library;
+          hydro.requestValue = stale.promise;
+          hydro.requestError = rejected.promise;
+          const node = document.createElement("p");
+          onCleanup(cleanup, node);
+          render(node, undefined, false);
+          node.remove();
+        });
+
+        await server.withServerDOM({}, async ({ document, library }) => {
+          const { hydro, render, setReactivity } = library;
+          hydro.requestValue = "current";
+          const node = document.createElement("p");
+          node.textContent = "{{requestValue}}";
+          setReactivity(node);
+          render(node, undefined, false);
+          stale.resolve("obsolete");
+          rejected.reject(new Error("Obsolete request"));
+          await new Promise<void>((complete) => setImmediate(complete));
+          expect(node.textContent).toBe("current");
+        });
+
+        expect(cleanup).toHaveBeenCalledOnce();
+        expect(reportError).not.toHaveBeenCalled();
+      } finally {
+        reportError.mockRestore();
+      }
+    },
+  );
+
+  it.each(["happy-dom", "jsdom"] as const)(
     "clears cookies between %s server sessions",
     async (renderer) => {
       const server = await loadServer();

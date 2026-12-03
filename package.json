@@ -1,6 +1,6 @@
 {
   "name": "hydro-js-integrations",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Integrations for Vite and Astro and more TBC",
   "type": "module",
   "exports": {
@@ -60,7 +60,7 @@
     "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.11",
     "astro": "^7.4.14",
-    "hydro-js": "^1.10.3",
+    "hydro-js": "^2.0.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"
@@ -80,6 +80,6 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "hydro-js": "^1.10.1"
+    "hydro-js": "^2.0.0"
   }
 }
