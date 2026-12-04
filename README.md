@@ -15,10 +15,30 @@ This package exposes three integration entry points:
 ## Development
 
 ```sh
-npm run test:ci
+npm ci
+npm test
 npm run typecheck
-npm run build
 ```
+
+`npm test` (or `npm t`) builds the package, runs the package tests once, and exits.
+It also runs the SSR checks for Vite, Astro, and Next.js against the local build.
+With Deno 2.9+ installed, run `npm run test:deno` for the Hono and Fresh checks.
+
+All five check Bausteine's projected notes and the count initialized by
+`onProjected` with both `happy-dom` and `jsdom`. The tests live in this
+repository and do not require the showcases or the old demo checkouts.
+
+Run `npx playwright install chromium` once, then `npm run test:browser` to
+verify that Chromium upgrades HTML from both renderers without closing an open
+disclosure, filters the notes, updates when a note is added, and cleans up on
+disconnect and reconnect.
+
+## Examples
+
+The standalone [Hydro SSR Examples](hydro-js-ssr-examples/README.md) project
+contains runnable showcases for Vite, Astro, Next.js, Deno + Hono, and Fresh.
+All five demonstrate one shared Bausteine web component using the published
+package. See its README for startup commands.
 
 ## Vite
 
@@ -40,17 +60,9 @@ plugins: [hydroJS({ renderer: "jsdom" })];
 
 The default renderer is `happy-dom`.
 
-Have a look here for an Integration with Vite: https://github.com/Krutsch/vite-ssr-hydrojs
-
 ## Astro
 
-Either start a new project like:
-
-```sh
-npm create astro@latest -- --template krutsch/astro-hydro-js
-```
-
-or add the changes to the config:
+Add the integration to your Astro config:
 
 > astro.config.ts
 
@@ -67,8 +79,6 @@ You can pass the same renderer option through the Astro integration:
 ```js
 integrations: [hydroJS({ renderer: "jsdom" })];
 ```
-
-Have a look here for an Integration with Astro: https://github.com/Krutsch/astro-hydro-js
 
 ## Server (Deno + Hono example)
 
@@ -111,55 +121,9 @@ const output = await withServerDOM(
 
 `window` and `document` are process globals required by hydro-js. The callback queue prevents concurrent requests from replacing those globals while another render is active. Renderer and renderer options are locked after the first Hydro import because hydro-js caches DOM-bound parsers and selectors. Keep network and database work outside the callback when possible.
 
-### Example
-
-> Server file
-
-```js
-import type { HtmlEscapedString } from "hono/utils/html";
-import { Hono } from "hono";
-import { serveStatic } from "hono/deno";
-import { renderToReadableStream } from "hono/jsx/streaming";
-import "./ssr.ts";
-import { renderRootToString } from "hydro-js-integrations/server";
-
-
-const app = new Hono();
-
-app.get("/", (c) => {
-  const stream = renderToReadableStream(
-   ("<!DOCTYPE html>" + renderRootToString()) as HtmlEscapedString
-  );
-
-  return c.body(stream, {
-    headers: {
-      "Content-Type": "text/html; charset=UTF-8",
-      "Transfer-Encoding": "chunked",
-    },
-  });
-});
-app.use("*", serveStatic({ root: "./build" })); // Optional: where the static files are
-
-Deno.serve({ port: 3000 }, app.fetch);
-```
-
-<br>
-
-> ssr.ts
-
-```js
-import { getLibrary } from "hydro-js-integrations/server";
-const { render, html } = await getLibrary();
-
-try {
-  const decoder = new TextDecoder("utf-8");
-  const data = await Deno.readFile("build/index.html");
-  render(html`${decoder.decode(data)}`, document.documentElement, false);
-  // ...
-} catch (err) {
-  console.error(err);
-}
-```
+The [Deno + Hono example](hydro-js-ssr-examples/apps/deno/server.ts) uses
+`withServerDOM()` to render a Bausteine element for each request. Import and
+register custom elements after initializing the server DOM, before rendering.
 
 ## Next.js
 
@@ -251,127 +215,11 @@ export default async function Home() {
 }
 ```
 
-Have a look here for an Integration with Next.js: https://github.com/Krutsch/next-ssr-hydrojs
+The [Next.js example](hydro-js-ssr-examples/apps/next/app/page.jsx) shows the shared
+Bausteine element in an App Router server component.
 
 ## Fresh
 
-Fresh 2.x uses Preact as its renderer, so hydro-js components live inside Preact islands.
-
-Add `hydro-js` and `happy-dom` to your `deno.json` imports and externalize them for SSR:
-
-> deno.json (imports excerpt)
-
-```json
-"hydro-js": "npm:hydro-js@^1.9.0",
-"happy-dom": "npm:happy-dom@^20.10.6"
-```
-
-> vite.config.ts
-
-```js
-import { defineConfig } from "vite";
-import { fresh } from "@fresh/plugin-vite";
-
-export default defineConfig({
-  plugins: [fresh()],
-  ssr: {
-    external: ["hydro-js", "happy-dom"],
-  },
-});
-```
-
-Create a small SSR helper that initializes happy-dom and re-exports hydro-js:
-
-> utils/hydro-ssr.ts
-
-```js
-import { Window } from "happy-dom";
-
-const win = new Window();
-win.document.write("");
-await win.happyDOM.waitUntilComplete();
-
-globalThis.window = win;
-globalThis.document = win.document;
-
-const hydro = await import("hydro-js");
-
-export function renderToString(el) {
-  return el.outerHTML;
-}
-
-export { hydro };
-```
-
-Create a component (same pattern as the other integrations):
-
-> components/counter.ts
-
-```js
-export function createCounter(html, reactive) {
-  const count = reactive(0);
-
-  return html`
-    <div>
-      <button onclick=${() => count((val) => val + 1)}>
-        count is ${count}
-      </button>
-    </div>
-  `;
-}
-```
-
-Create a generic Preact island wrapper that hydrates any hydro-js component on the client:
-
-> islands/HydroIsland.tsx
-
-```jsx
-import { useEffect, useRef } from "preact/hooks";
-
-async function loadAndCreate(name, hydro) {
-  const { html, reactive, ternary } = hydro;
-  return (await import(`../components/${name}.ts`))[
-    `create${name.charAt(0).toUpperCase() + name.slice(1)}`
-  ](html, reactive, ternary);
-}
-
-export default function HydroIsland({ component, ssrHtml }) {
-  const ref = useRef(null);
-
-  useEffect(() => {
-    async function hydrate() {
-      const hydro = await import("hydro-js");
-      if (!ref.current) return;
-
-      const el = await loadAndCreate(component, hydro);
-      ref.current.innerHTML = "";
-      hydro.render(el, ref.current);
-    }
-    hydrate();
-  }, [component]);
-
-  return ssrHtml ? (
-    <div ref={ref} dangerouslySetInnerHTML={{ __html: ssrHtml }} />
-  ) : (
-    <div ref={ref}>Loading...</div>
-  );
-}
-```
-
-Use it in a route – SSR happens at module level via the helper:
-
-> routes/index.tsx
-
-```jsx
-import HydroIsland from "../islands/HydroIsland.tsx";
-import { hydro, renderToString } from "../utils/hydro-ssr.ts";
-import { createCounter } from "../components/counter.ts";
-
-const counterHtml = renderToString(createCounter(hydro.html, hydro.reactive));
-
-export default function Home() {
-  return <HydroIsland component="counter" ssrHtml={counterHtml} />;
-}
-```
-
-Have a look here for an Integration with Fresh: https://github.com/Krutsch/fresh-ssr-hydrojs
+The [Fresh example](hydro-js-ssr-examples/apps/fresh/server.ts) uses Preact for
+the page shell and `withServerDOM()` for the Bausteine fragment. It does not
+need a separate Happy DOM setup.

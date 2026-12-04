@@ -1,4 +1,8 @@
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { assertPage } from "./ssr-assertions.mjs";
 
 function clearDomGlobals() {
   delete (globalThis as { window?: unknown }).window;
@@ -41,6 +45,22 @@ describe("server integration", () => {
       '<head><title>Hydro</title></head><body><main id="app">Ready</main></body>',
     );
   });
+
+  it.each(["happy-dom", "jsdom"] as const)(
+    "serializes a Bausteine panel after projection with %s",
+    async (renderer) => {
+      const runner = fileURLToPath(
+        new URL("./fixtures/ssr/server-runner.mjs", import.meta.url),
+      );
+      const content = "Discuss the release notes.";
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [runner, renderer, content],
+        { timeout: 5_000 },
+      );
+      assertPage(stdout, content, renderer);
+    },
+  );
 
   it("keeps the current DOM across repeated getLibrary calls", async () => {
     const server = await loadServer();

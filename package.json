@@ -33,8 +33,11 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "test": "vitest",
-    "test:ci": "vitest --run",
+    "test": "npm run test:vitest && npm run test:deno && npm run test:browser && npm run typecheck",
+    "test:ci": "npm test",
+    "test:vitest": "npm run build && vitest run --dir tests",
+    "test:browser": "npm run build && node --test tests/panel.browser.mjs",
+    "test:deno": "npm run build && deno test --config tests/deno/deno.json --frozen --allow-env --allow-read tests/deno",
     "typecheck": "tsc --noEmit"
   },
   "repository": {
@@ -60,7 +63,12 @@
     "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.11",
     "astro": "^7.4.14",
+    "bausteine": "^1.4.5",
     "hydro-js": "^2.0.0",
+    "next": "^16.5.0",
+    "playwright": "^1.65.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"
