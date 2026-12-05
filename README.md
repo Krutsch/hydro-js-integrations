@@ -6,39 +6,264 @@
 npm i hydro-js-integrations
 ```
 
-This package exposes three integration entry points:
+This package exposes these integration entry points:
 
-- `hydro-js-integrations/server` for server-side DOM setup and serialization.
+- `hydro-js-integrations/server` for server rendering and renderer selection.
+- `hydro-js-integrations/compiler` for opt-in, DOM-free HTML generation at build time.
 - `hydro-js-integrations/vite` for JSX transform setup in Vite.
 - `hydro-js-integrations/astro` for Astro renderer registration.
 
 ## Development
 
+Use a maintained Node release that satisfies [package.json](package.json) and
+the development dependencies (for example, Node 22.23.4 or later in the 22.x
+line). Install Deno 2.9+ and the Playwright Chromium binary for the full suite:
+
 ```sh
 npm ci
+npx playwright install chromium
 npm test
-npm run typecheck
 ```
 
-`npm test` (or `npm t`) builds the package, runs the package tests once, and exits.
-It also runs the SSR checks for Vite, Astro, and Next.js against the local build.
-With Deno 2.9+ installed, run `npm run test:deno` for the Hono and Fresh checks.
+`npm test` (or `npm t`) renders the same Bausteine panel with each of the five
+renderers (Happy DOM, jsdom, LinkeDOM, the compiler, and Chromium) in Vite
+(development and production builds), Astro, Next.js, Deno/Hono, Fresh, and the
+`createServerRenderer()` server API. Every case checks that Bausteine projected
+the slotted notes, rendered its status, and left the client-only filter hidden.
+The compiler cannot run custom elements, so its fixture emits Bausteine SSR
+markup statically; a parity test compares it with output from the real
+component. `npm test` builds the package and generated fixtures once, runs the
+test suites, and typechecks the package. The LinkeDOM check fails rather than
+skips if the installed Hydro is too old.
+The Deno test runner and examples grant access only to explicitly named
+environment variables. Chromium tests pass the browser a sanitized environment.
 
-All five check Bausteine's projected notes and the count initialized by
-`onProjected` with both `happy-dom` and `jsdom`. The tests live in this
-repository and do not require the showcases or the old demo checkouts.
+`npm run build:test` builds the package and writes the compiled panel and
+bundled Chromium entry to `tests/fixtures/ssr/generated/`. Each test suite can
+also run by itself; its script builds these fixtures first.
 
-Run `npx playwright install chromium` once, then `npm run test:browser` to
-verify that Chromium upgrades HTML from both renderers without closing an open
-disclosure, filters the notes, updates when a note is added, and cleans up on
-disconnect and reconnect.
+Run `npm run test:browser` for Chromium SSR and browser upgrade checks. The SSR
+tests use native Chromium to render reactive HTML in isolated contexts. The
+upgrade checks load the server API output of all five renderers in Chromium and
+verify that Bausteine adopts it without losing disclosure state.
 
 ## Examples
 
-The standalone [Hydro SSR Examples](hydro-js-ssr-examples/README.md) project
+The standalone [example](example/README.md) project
 contains runnable showcases for Vite, Astro, Next.js, Deno + Hono, and Fresh.
 All five demonstrate one shared Bausteine web component using the published
 package. See its README for startup commands.
+
+## Select a server renderer
+
+Starting in 2.0, `jsdom` replaces `happy-dom` as the default for DOM-backed
+SSR in Vite, Astro, `getLibrary()`, and `withServerDOM()`. Select `happy-dom`
+explicitly to keep using Happy DOM options or serializable native shadow roots.
+
+Use `createServerRenderer({ renderer, ... })` from
+`hydro-js-integrations/server` to select any of the five backends. This API
+still requires an explicit `renderer`:
+
+| `renderer`    | What to provide                                                                                                 |
+| ------------- | --------------------------------------------------------------------------------------------------------------- |
+| `"happy-dom"` | A DOM render callback and optional Happy DOM options.                                                           |
+| `"jsdom"`     | A DOM render callback and optional JSDOM constructor arguments.                                                 |
+| `"linkedom"`  | A DOM render callback. Requires Hydro 2.1 or later.                                                             |
+| `"compiler"`  | A compiled function that returns HTML or an async iterable of HTML chunks.                                      |
+| `"chromium"`  | `rendererOptions.entry`, a browser module URL, and optional `allowedOrigins`, `launchOptions`, and `timeoutMs`. |
+
+```js
+import { createServerRenderer } from "hydro-js-integrations/server";
+
+const server = await createServerRenderer({
+  renderer: "jsdom",
+  render({ title }, { document, library }) {
+    document.title = title;
+    library.render(library.h("main", null, title), undefined, false);
+  },
+});
+
+const contents = await server.render({ title: "Hydro SSR" });
+await server.close();
+```
+
+The three local DOM backends take constructor options under `rendererOptions`
+where supported. They serialize `<head>` and `<body>` after the callback
+finishes, as does Chromium. The compiler adapter returns HTML unchanged and
+collects chunks when given a streaming function. Reuse the renderer across
+requests and call `close()` on shutdown;
+only Chromium owns a separate process to close.
+
+Use `withServerDOM()` directly when you need the Node-side DOM context or want
+to serialize something other than the whole document. It, `setRenderer()`, and
+the Vite and Astro renderer options accept the three local DOMs only.
+
+For native Shadow DOM, use Happy DOM or Chromium and create roots with
+`attachShadow({ mode: "open", serializable: true })`. The pinned jsdom and
+LinkeDOM versions serialize light DOM only. Set
+`requireSerializableShadowRoots: true` on `withServerDOM()` or on a local DOM
+`createServerRenderer()` configuration to reject either backend before rendering.
+The compiler can also emit a declarative shadow template without a DOM.
+
+## Compiled SSR (Experimental)
+
+Compile explicitly selected pure `h()` components into an ESM renderer:
+
+```js
+export function Greeting(h, props) {
+  return h("main", { "data-page": props.page }, h("h1", null, props.title));
+}
+```
+
+Use the compiler in your build script, not in the request handler:
+
+```js
+import { readFile, writeFile } from "node:fs/promises";
+import { compileSSR } from "hydro-js-integrations/compiler";
+
+const source = await readFile(
+  new URL("./greeting.mjs", import.meta.url),
+  "utf8",
+);
+const code = compileSSR(source, {
+  entries: ["Greeting"],
+  filename: "greeting.mjs",
+});
+await writeFile(new URL("./greeting.server.mjs", import.meta.url), code);
+```
+
+Import `Greeting` from the generated module and select `"compiler"` at runtime:
+
+```js
+import { createServerRenderer } from "hydro-js-integrations/server";
+import { Greeting } from "./greeting.server.mjs";
+
+const server = await createServerRenderer({
+  renderer: "compiler",
+  render: Greeting,
+});
+const html = await server.render({ page: "home", title: "Welcome" });
+```
+
+You can also call `Greeting(data)` directly. The generated module does not
+import Hydro, a DOM backend, or the compiler. It does not hydrate on the client.
+
+Selected functions and the components they call can have `const` bindings
+followed by a single return. They can take `h` first and then plain data, as above, or import
+`{ h }` (optionally aliased) from `hydro-js`. The compiler removes that import
+from the generated module. The compiler accepts nested object destructuring,
+pure module constants, template literals, logical and comparison expressions,
+and named or default export aliases for named functions.
+
+For JSX/TSX, first transpile to JavaScript using Hydro's classic `h` factory.
+For example, with Vite 8's build tool in a build script:
+
+```js
+import { transformWithOxc } from "vite";
+
+const filename = "greeting.tsx";
+const tsx = await readFile(new URL(`./${filename}`, import.meta.url), "utf8");
+const { code: js } = await transformWithOxc(tsx, filename, {
+  jsx: { runtime: "classic", pragma: "h", pragmaFrag: "h" },
+});
+const code = compileSSR(js, { entries: ["Greeting"], filename });
+```
+
+For this form, the source imports `h` and exports a declaration such as
+`function Greeting({ title }: { title: string }) { return <h1>{title}</h1>; }`.
+Local components and synchronous compiled sibling imports can receive JSX props
+and children. Destructure `children` from the props to render them; the array
+preserves the original argument order and spreads. The compiler accepts property
+reads, ternaries, array literals (which may nest), and
+`.map((item, index) => ...)` as a child list, with or without a spread. It uses
+indexed loops for dense arrays and builds a mapped array only when passing it to
+a component.
+
+- Use ordinary static HTML tags or static custom-element hosts. Void tags such
+  as `img`, `input`, and `br` cannot have children. Use `h({ children: [...] })`
+  or `h(h, null, ...children)` for fragments.
+- Strings, numbers, booleans, `null`, and `undefined` follow Hydro's text
+  coercion. In particular, `false` renders as text; use an empty string or an
+  empty child list when nothing should render.
+- Static props and object spreads accept supported HTML attributes. `class`,
+  `data-*`, and `aria-*` omit nullish values; reflected string properties such
+  as `id` and `title` stringify them. Hydro's boolean attributes use truthiness
+  and emit an empty value when present. `on*` props are omitted, not attached.
+- `draggable` and `spellcheck` keep their explicit values, including `false`;
+  `hidden` also preserves the distinct `"until-found"` state. The server JSX
+  factory from `getLibrary()` and `withServerDOM()` matches this behavior for
+  primitive props. When calling Hydro directly or using reactive attributes,
+  use native attributes for these values until Hydro handles them itself.
+- In the injected-`h` form, an optional `template` parameter immediately after `h` allows
+  `template({ shadowrootmode: "open", shadowrootclonable: true }, ...children)`
+  as the first child of a static custom-element host. It supports multiple
+  shadow children and boolean shadow flags without executing a custom element.
+  The DOM caller may supply a helper that appends the children to a template's
+  `content`.
+
+Use valid HTML nesting and trusted URLs: escaping text and quoted attributes
+does not validate URL schemes. The subset excludes raw-text and RCDATA tags
+(`script`, `style`, `title`, `textarea`), CSSOM-backed `style`, class objects,
+and special form property handling such as `input.value`. For portability,
+`input.type` must be lowercase, and `role`, `slot`, `<slot name>`, and
+`video.poster` must not be nullish when supplied. Unsupported syntax fails
+compilation; unsupported values or keys supplied via spreads fail rendering.
+
+Dynamic component tags, reactive bindings, lifecycle hooks, and live custom
+elements are outside the compiled subset. Use `withServerDOM()` to execute
+those components with Hydro's runtime.
+
+### Opt in from Vite or Astro
+
+With `hydroJS()` configured, select exports from a server-side module import:
+
+```js
+import { Greeting } from "./greeting.tsx?hydro-ssr=Greeting";
+
+const html = await Greeting({ title: "Welcome" });
+```
+
+Use comma-separated names for multiple exports or `?hydro-ssr=default` for a
+named function exported as default. The transform runs after JSX lowering and
+returns a function-level source map. Client imports with this query are rejected;
+ordinary client and server imports keep their existing behavior.
+
+Use `&fallback=dom` to allow a module outside the compiler subset to render via
+the normal component in `withServerDOM()`. This is a module-level fallback on
+unsupported syntax, not on parse errors or bad request data. Select explicitly
+named exports rather than wildcard re-exports, and await the fallback result.
+The fallback passes `h` and the optional shadow-template helper to local
+functions declared with those parameters, just as the compiler accepts.
+Synchronous compiled components can import sibling renderers with
+`?hydro-ssr=Name` without a fallback. Allow trusted, pure data helpers explicitly
+with `dataHelpers: { "./format.mjs": ["formatTitle"] }` in `compileSSR()` options
+or the Vite/Astro integration config. Helper modules still run on the server.
+
+In Astro, render the queried component normally for static HTML. Do not pass it
+slots or a `client:*` directive. For an interactive island, keep a separate
+normal Hydro component import and use the existing Astro client directive there.
+Compiled shells have no hydration markers or state-transfer scripts.
+
+### Stream a compiled entry
+
+An `async function` compiles to an async generator. An awaited text child
+flushes the preceding markup, then emits the escaped value in order:
+
+```jsx
+export async function Page({ title, detail }) {
+  return (
+    <main>
+      <h1>{title}</h1>
+      <p>{await detail}</p>
+    </main>
+  );
+}
+```
+
+Pass the result to `Readable.from(Page(props))` for Node streaming, or iterate
+it directly. Awaited attributes, awaited children in mapped lists or branches, and
+async child components are not supported. Astro and `createServerRenderer()`
+collect the stream into HTML. No injected scripts or out-of-order swaps are used.
 
 ## Vite
 
@@ -52,15 +277,34 @@ import hydroJS from "hydro-js-integrations/vite";
 ...
 ```
 
-The Vite integration also accepts a server renderer option:
+The Vite integration defaults to `jsdom`. To opt into another renderer:
 
 ```js
-plugins: [hydroJS({ renderer: "jsdom" })];
+plugins: [hydroJS({ renderer: "happy-dom" })];
 ```
 
-The default renderer is `happy-dom`.
-
 ## Astro
+
+With Hydro 2.2 or later, the client adapter first calls Hydro's public
+`hydrate(candidate, container)` primitive for a matching plain HTML/JSX island.
+Core owns binding, event, and lifecycle adoption; this package owns Astro
+activation and `astro:unmount`. Existing elements, focused inputs, edits, and
+selections survive matching activation, and two-way state starts from the live
+controls.
+
+A structural mismatch logs its location and explicitly remounts only that
+island, using the existing form-state/focus preservation path. Custom elements,
+shadow roots, templates, and pre-initialized `view()` trees use this fallback;
+their own component adapters still own upgrade behavior. Repeated activation
+disposes the previous activation before mounting the replacement, avoiding
+duplicate bindings. Setup errors other than `HydrationMismatchError` propagate.
+
+Hydro 2.0/2.1 remains supported through the legacy adoption/remount path; the
+adapter feature-detects the new API, so no premature dependency bump is needed.
+Compiled imports remain static-only and cannot use Astro `client:*` directives.
+A separate normal runtime component can adopt equivalent compiled HTML through
+Hydro directly; there is no compiler hydration manifest or automatic state
+serialization.
 
 Add the integration to your Astro config:
 
@@ -74,19 +318,19 @@ integrations: [hydroJS()],
 ...
 ```
 
-You can pass the same renderer option through the Astro integration:
+Astro also defaults to `jsdom` and accepts the same renderer option:
 
 ```js
-integrations: [hydroJS({ renderer: "jsdom" })];
+integrations: [hydroJS({ renderer: "happy-dom" })];
 ```
 
 ## Server (Deno + Hono example)
 
-- Server rendering uses `happy-dom` by default, or `jsdom` when configured.
+- Server rendering uses `jsdom` by default, or `happy-dom` or `linkedom` when configured.
 - `getLibrary()` initializes the DOM and imports `hydro-js`. Repeated calls reuse the current DOM, so split SSR chunks can call it safely.
 - Pass renderer options to the first `getLibrary(options)` call. Renderer configuration is locked after Hydro initializes.
 - Use `withServerDOM(options, callback)` for request rendering. It queues overlapping sessions, resets one Hydro-bound DOM between requests, and restores previous globals even when rendering fails.
-- Session resets clear the renderer's entire cookie jar, including HTTP-only and path-scoped cookies. A jsdom cookie jar supplied in renderer options must not be shared with other consumers.
+- For renderers with a cookie jar, session resets clear it, including HTTP-only and path-scoped cookies. A jsdom cookie jar supplied in renderer options must not be shared with other consumers.
 - Server renders created through Hydro's `render()` are disposed before the next session resets the DOM. Keep application-owned timers, listeners, and other resources in the request callback's own cleanup path.
 - The callback context is the authoritative request interface: use `context.serializeRoot()` and `context.serialize(element)` so serialization stays bound to that session's DOM. Top-level serializers remain compatibility helpers for the active global DOM.
 - `renderRootToString()` serializes the document's `<head>` and `<body>` content.
@@ -94,15 +338,34 @@ integrations: [hydroJS({ renderer: "jsdom" })];
 
 ### Renderer options
 
-```js
-import { setRenderer, getLibrary } from "hydro-js-integrations/server";
+With the default `jsdom` renderer, pass a tuple of JSDOM constructor arguments:
 
-setRenderer("jsdom");
+```js
+import { getLibrary } from "hydro-js-integrations/server";
+
 const { html, render } = await getLibrary([
   "<!doctype html><html><head></head><body></body></html>",
   { url: "https://example.test/" },
 ]);
 ```
+
+The same tuple goes in `rendererOptions` for `withServerDOM()`. Set `url` if
+the rendering code uses cookies or web storage. For Happy DOM options, call
+`setRenderer("happy-dom")` before the first `getLibrary()` call, or pass
+`{ renderer: "happy-dom" }` to `withServerDOM()`.
+
+LinkeDOM is an opt-in alternative (requires `hydro-js` 2.1.0 or later). Select
+it with `setRenderer("linkedom")` before the first Hydro import, or pass
+`{ renderer: "linkedom" }` to `withServerDOM()`; Vite and Astro accept it in
+`hydroJS({ renderer: "linkedom" })`. Deno projects with an explicit import map
+can map `linkedom` to `npm:linkedom@0.18.15`.
+
+Unlike Happy DOM and jsdom, LinkeDOM takes no `rendererOptions`, serializes
+child HTML with `innerHTML`, and has no browser location, per-window storage, or
+cookie jar. A session reset drops `document.cookie` assigned during rendering
+without touching process storage. The adapter makes `window.DocumentFragment`
+constructible, as Bausteine projection requires. Use Happy DOM or jsdom when
+components need other APIs LinkeDOM lacks.
 
 ### Isolated request rendering
 
@@ -121,13 +384,67 @@ const output = await withServerDOM(
 
 `window` and `document` are process globals required by hydro-js. The callback queue prevents concurrent requests from replacing those globals while another render is active. Renderer and renderer options are locked after the first Hydro import because hydro-js caches DOM-bound parsers and selectors. Keep network and database work outside the callback when possible.
 
-The [Deno + Hono example](hydro-js-ssr-examples/apps/deno/server.ts) uses
+The [Deno + Hono example](example/apps/deno/server.ts) uses
 `withServerDOM()` to render a Bausteine element for each request. Import and
 register custom elements after initializing the server DOM, before rendering.
 
+## Chromium SSR
+
+Use the optional Playwright peer for a real browser DOM on the server:
+
+```sh
+npm install playwright
+npx playwright install chromium
+```
+
+Bundle the entry below as browser ESM, including Hydro, and serve it at a trusted
+HTTP(S) URL. The default export receives serializable request data and populates
+the document. Wait for any asynchronous DOM work before returning.
+
+```js
+import { h, render } from "hydro-js";
+
+export default function renderPage({ title }) {
+  document.title = title;
+  render(h("main", null, h("h1", null, title)), undefined, false);
+}
+```
+
+```js
+import { createServerRenderer } from "hydro-js-integrations/server";
+
+const server = await createServerRenderer({
+  renderer: "chromium",
+  rendererOptions: { entry: "https://example.test/ssr-entry.js" },
+});
+try {
+  const contents = await server.render({ title: "Hydro SSR" });
+  const html = `<!doctype html><html lang="en">${contents}</html>`;
+  // Send html as the response body.
+} finally {
+  await server.close();
+}
+```
+
+In a server, reuse one renderer and call `close()` on shutdown. Each render uses
+a fresh browser context, runs Hydro in SSR mode, and returns `<head>` and `<body>`
+HTML, including serializable shadow roots. Configure Playwright with
+`launchOptions` and the page-render deadline with `timeoutMs` (default: 10,000).
+Chromium runs outside the Node process, so the browser module does the rendering
+instead of a Node DOM callback. Supply a fixed, application-controlled entry URL
+and trusted code; never choose the entry from request input. Use HTTPS outside
+local development.
+
+Page HTTP(S) requests are limited to the entry origin by default. If the entry
+needs another trusted origin, add it to `rendererOptions.allowedOrigins` as an
+origin with no path, query, or credentials. Redirects, WebSockets, and service
+workers are blocked. These browser controls are defense in depth, not a sandbox
+for untrusted code. Enforce a separate outbound network policy on the Chromium
+process when deploying SSR in production.
+
 ## Next.js
 
-Add `happy-dom` and `jsdom` to `serverExternalPackages` in your Next.js config so they stay server-only:
+Keep the DOM renderers server-only by listing them in `serverExternalPackages`:
 
 > next.config.ts
 
@@ -135,91 +452,26 @@ Add `happy-dom` and `jsdom` to `serverExternalPackages` in your Next.js config s
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["happy-dom", "jsdom"],
+  serverExternalPackages: ["happy-dom", "jsdom", "linkedom"],
 };
 
 export default nextConfig;
 ```
 
-Create a component – a plain function that receives hydro-js and returns a DOM Element:
+The [Next.js example](example/apps/next/app/page.jsx) renders a Bausteine web
+component through [withServerDOM()](example/shared/render.js). Pass only
+application-generated markup to the server component's HTML sink. The paired
+[client component](example/apps/next/app/panel-client.jsx) imports the custom
+element registration in an effect, so the browser upgrades the server-rendered
+host without first clearing it. The [panel](example/shared/panel.js) preserves
+the disclosure state and cleans up its listeners on disconnect.
 
-> components/counter.ts
-
-```js
-export function createCounter({ html, reactive }: typeof import("hydro-js")) {
-  const count = reactive(0);
-
-  return html`
-    <div>
-      <button onclick=${() => count((val) => val + 1)}>
-        count is ${count}
-      </button>
-    </div>
-  `;
-}
-```
-
-Create a generic `"use client"` island wrapper that hydrates any component on the client:
-
-> components/HydroIsland.tsx
-
-```jsx
-"use client";
-
-import { useRef, useEffect } from "react";
-
-export default function HydroIsland({ ssrHtml, component }) {
-  const ref = useRef(null);
-
-  useEffect(() => {
-    async function hydrate() {
-      const hydro = await import("hydro-js");
-      const factory = (await import(`./${component}`))[
-        `create${component[0].toUpperCase() + component.slice(1)}`
-      ];
-
-      if (!ref.current) return;
-
-      ref.current.innerHTML = "";
-      hydro.render(factory(hydro), ref.current);
-    }
-    hydrate();
-  }, [component]);
-
-  return <div ref={ref} dangerouslySetInnerHTML={{ __html: ssrHtml }} />;
-}
-```
-
-Use it in a Server Component – SSR happens via `getLibrary()` + `renderToString()`:
-
-> app/page.tsx
-
-```jsx
-import HydroIsland from "@/components/HydroIsland";
-import { getLibrary, renderToString } from "hydro-js-integrations/server";
-import { createCounter } from "@/components/counter";
-
-function ssrRender(html, node) {
-  return renderToString(html`<div>${node}</div>`);
-}
-
-export default async function Home() {
-  const hydro = await getLibrary();
-
-  return (
-    <HydroIsland
-      component="counter"
-      ssrHtml={ssrRender(hydro.html, createCounter(hydro))}
-    />
-  );
-}
-```
-
-The [Next.js example](hydro-js-ssr-examples/apps/next/app/page.jsx) shows the shared
-Bausteine element in an App Router server component.
+For a plain Hydro component without a custom-element upgrade, clearing the
+server container and calling `render()` is a client remount, not in-place
+hydration. It can lose focus and edits made before the client module loaded.
 
 ## Fresh
 
-The [Fresh example](hydro-js-ssr-examples/apps/fresh/server.ts) uses Preact for
+The [Fresh example](example/apps/fresh/server.ts) uses Preact for
 the page shell and `withServerDOM()` for the Bausteine fragment. It does not
 need a separate Happy DOM setup.

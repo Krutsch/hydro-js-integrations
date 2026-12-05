@@ -1,6 +1,8 @@
+import type { CompileSSROptions } from "./compiler.js";
 import type { Renderer } from "./server.js";
-export default function hydroJS({ renderer }?: {
+export default function hydroJS({ renderer, dataHelpers, }?: {
     renderer?: Renderer;
+    dataHelpers?: CompileSSROptions["dataHelpers"];
 }): {
     name: string;
     config(): {
@@ -9,6 +11,7 @@ export default function hydroJS({ renderer }?: {
                 runtime: "classic";
                 pragma: string;
                 pragmaFrag: string;
+                development: boolean;
             };
             jsxInject: string;
         };
@@ -18,6 +21,7 @@ export default function hydroJS({ renderer }?: {
         esbuild: {
             jsxFactory: string;
             jsxFragment: string;
+            jsxDev: boolean;
             jsxInject: string;
         };
     };
@@ -25,6 +29,6 @@ export default function hydroJS({ renderer }?: {
         ssr?: boolean;
     }): Promise<{
         code: string;
-        map: import("magic-string").SourceMap;
+        map: import("magic-string").SourceMap | null;
     } | undefined>;
 };

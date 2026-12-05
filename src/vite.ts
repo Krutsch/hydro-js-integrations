@@ -1,10 +1,13 @@
 import { version } from "vite";
 import MagicString from "magic-string";
-import type { Renderer } from "./server.js";
+import type { CompileSSROptions } from "./compiler.js";
+import { compiledSSRKey } from "./compiled-output.js";
+import type { DOMFallbackIntrinsics, Renderer } from "./server.js";
 import {
-  parseModuleImports,
   type ImportBinding,
   type NamedImport,
+  parseDOMFallbackExports,
+  parseModuleImports,
 } from "./vite-imports.js";
 
 const JSX_TOKEN = "/*Add JSX*/";
@@ -54,7 +57,9 @@ function renderBinding(binding: ImportBinding) {
 }
 
 function renderImport(bindings: ImportBinding[], source: string) {
-  return `import { ${bindings.map(renderBinding).join(", ")} } from "${source}";`;
+  return `import { ${bindings
+    .map(renderBinding)
+    .join(", ")} } from "${source}";`;
 }
 
 function removeRuntimeImport(magic: MagicString, declaration: NamedImport) {
@@ -75,11 +80,50 @@ function removeRuntimeImport(magic: MagicString, declaration: NamedImport) {
 function transformResult(magic: MagicString, id: string) {
   return {
     code: magic.toString(),
-    map: magic.generateMap({ hires: true, source: id, includeContent: true }),
+    map: magic.generateMap({
+      hires: "boundary",
+      source: id,
+      includeContent: true,
+    }),
   };
 }
 
-export default function hydroJS({ renderer }: { renderer?: Renderer } = {}) {
+function domFallback(
+  id: string,
+  query: URLSearchParams,
+  entries: { name: string; intrinsics?: DOMFallbackIntrinsics }[],
+  renderer?: Renderer,
+) {
+  query.delete("hydro-ssr");
+  query.delete("fallback");
+  const source = `${id}${query.size ? `?${query}` : ""}`;
+  const bindings = entries.map(({ name, intrinsics }, index) => {
+    const local = `$fallback${index}`;
+    return `const ${local} = (props) => renderDOMComponent($load, ${JSON.stringify(
+      name,
+    )}, props, ${JSON.stringify(renderer) ?? "undefined"}${
+      intrinsics ? `, ${JSON.stringify(intrinsics)}` : ""
+    });
+Object.defineProperty(${local}, Symbol.for(${JSON.stringify(
+      compiledSSRKey,
+    )}), { value: true });
+export { ${local} as ${name} };`;
+  });
+  return {
+    code: `import { renderDOMComponent } from "hydro-js-integrations/server";
+const $load = () => import(${JSON.stringify(source)});
+${bindings.join("\n")}`,
+    map: null,
+  };
+}
+
+export default function hydroJS({
+  renderer,
+  dataHelpers,
+}: {
+  renderer?: Renderer;
+  dataHelpers?: CompileSSROptions["dataHelpers"];
+} = {}) {
   return {
     name: "hydro-js-plugin",
     config() {
@@ -90,6 +134,7 @@ export default function hydroJS({ renderer }: { renderer?: Renderer } = {}) {
                 runtime: "classic" as const,
                 pragma: "h",
                 pragmaFrag: "h",
+                development: false,
               },
               jsxInject: JSX_TOKEN,
             },
@@ -98,12 +143,62 @@ export default function hydroJS({ renderer }: { renderer?: Renderer } = {}) {
             esbuild: {
               jsxFactory: "h",
               jsxFragment: "h",
+              jsxDev: false,
               jsxInject: JSX_TOKEN,
             },
           };
     },
     async transform(code: string, id: string, options?: { ssr?: boolean }) {
       const tokenStart = code.indexOf(JSX_TOKEN_SEMICOLON);
+      const queryIndex = id.indexOf("?");
+      const query =
+        queryIndex < 0 ? null : new URLSearchParams(id.slice(queryIndex + 1));
+      if (query?.has("hydro-ssr")) {
+        if (!options?.ssr) {
+          throw new Error(`The hydro-ssr import is server-only: ${id}`);
+        }
+        const entries = query.get("hydro-ssr")!.split(",");
+        if (entries.some((name) => !/^[a-zA-Z_]\w*$/.test(name))) {
+          throw new SyntaxError(
+            `Expected comma-separated component names: ${id}`,
+          );
+        }
+        const fallback = query.get("fallback");
+        if (fallback !== null && fallback !== "dom") {
+          throw new Error(`Unknown Hydro SSR fallback: ${fallback}`);
+        }
+        const { compileSSRModule, UnsupportedSSRSource } =
+          await import("./compiler.js");
+        try {
+          return compileSSRModule(
+            code,
+            { entries, filename: id, dataHelpers },
+            {
+              jsx: tokenStart !== -1,
+              onlyExports: true,
+            },
+          );
+        } catch (error) {
+          if (fallback !== "dom" || !(error instanceof UnsupportedSSRSource)) {
+            throw error;
+          }
+          const exports = await parseDOMFallbackExports(code);
+          const selected = entries.map((name) => {
+            if (!exports.has(name)) {
+              throw new SyntaxError(
+                `${id}: ${name} is not an exported component`,
+              );
+            }
+            return { name, intrinsics: exports.get(name) };
+          });
+          return domFallback(
+            id.slice(0, queryIndex),
+            query,
+            selected,
+            renderer,
+          );
+        }
+      }
       if (tokenStart !== -1) {
         const magic = new MagicString(code, { filename: id });
         if (options?.ssr) {
@@ -167,11 +262,21 @@ export default function hydroJS({ renderer }: { renderer?: Renderer } = {}) {
             );
           }
         } else {
-          magic.overwrite(
-            tokenStart,
-            tokenStart + JSX_TOKEN_SEMICOLON.length,
-            'import { h } from "hydro-js";\n',
+          const tokenEnd = tokenStart + JSX_TOKEN_SEMICOLON.length;
+          const { named } = await parseModuleImports(code, "hydro-js");
+          const hasFactory = named.some(({ bindings }) =>
+            bindings.some(
+              ({ imported, local, typeOnly }) =>
+                !typeOnly && imported === "h" && local === "h",
+            ),
           );
+          if (hasFactory) magic.remove(tokenStart, tokenEnd);
+          else
+            magic.overwrite(
+              tokenStart,
+              tokenEnd,
+              'import { h } from "hydro-js";\n',
+            );
         }
 
         return transformResult(magic, id);

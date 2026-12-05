@@ -1,0 +1,1344 @@
+import {
+  type AnyNode,
+  type FunctionDeclaration,
+  getLineInfo,
+  parse,
+} from "acorn";
+import MagicString from "magic-string";
+import { compiledSSRKey } from "./compiled-output.js";
+
+export interface CompileSSROptions {
+  entries: readonly string[];
+  filename?: string;
+  dataHelpers?: Readonly<Record<string, readonly string[]>>;
+}
+
+export class UnsupportedSSRSource extends SyntaxError {}
+
+type Context = {
+  bindings: ReadonlySet<string>;
+  template: boolean;
+  stream?: boolean;
+  childBindings?: ReadonlySet<string>;
+};
+type Piece = string | { code: string; boundary?: AnyNode };
+type Emit = (node: AnyNode, context: Context, out: Piece[]) => void;
+
+const tags = new Set(
+  (
+    "a abbr address article aside audio b bdi bdo blockquote button canvas caption cite code " +
+    "colgroup data datalist dd del details dfn dialog div dl dt em fieldset figcaption figure " +
+    "footer form h1 h2 h3 h4 h5 h6 header hgroup i ins kbd label legend li main map mark menu " +
+    "meter nav object ol optgroup option output p picture pre progress q rp rt ruby s samp " +
+    "search section select slot small span strong sub summary sup table tbody td th thead " +
+    "tfoot time tr u ul var video"
+  ).split(" "),
+);
+const voidTags = new Set(
+  "area base br col embed hr img input link meta param source track wbr".split(
+    " ",
+  ),
+);
+const booleanAttrs = (
+  "allowfullscreen alpha async autofocus autoplay checked controls default defer disabled " +
+  "formnovalidate inert ismap itemscope loop multiple muted nomodule novalidate " +
+  "open playsinline readonly required reversed selected"
+).split(" ");
+const reflectedAttrs: Record<string, readonly string[]> = {
+  a: ["href", "rel", "target"],
+  audio: ["src"],
+  button: ["name"],
+  embed: ["src", "type"],
+  form: ["action", "name", "target"],
+  img: ["alt", "src"],
+  input: [
+    "autocomplete",
+    "autocapitalize",
+    "autocorrect",
+    "name",
+    "placeholder",
+  ],
+  link: ["href", "rel"],
+  meta: ["content", "name"],
+  select: ["name"],
+  source: ["src", "type"],
+  video: ["src"],
+};
+type AttrKind =
+  | "attribute"
+  | "boolean"
+  | "hidden"
+  | "property"
+  | "non-nullish"
+  | "input-type";
+const commonAttrs = Object.fromEntries<AttrKind>([
+  ...booleanAttrs.map((name) => [name, "boolean"] as const),
+  ["class", "attribute"],
+  ["draggable", "attribute"],
+  ["hidden", "hidden"],
+  ["id", "property"],
+  ["spellcheck", "attribute"],
+  ["title", "property"],
+  ["role", "non-nullish"],
+  ["slot", "non-nullish"],
+]);
+const elementAttrs = Object.fromEntries<AttrKind>([
+  ...Object.entries(reflectedAttrs).flatMap(([tag, names]) =>
+    names.map((name) => [`${tag}.${name}`, "property"] as const),
+  ),
+  ["input.type", "input-type"],
+  ["slot.name", "non-nullish"],
+  ["video.poster", "non-nullish"],
+]);
+const dataAriaAttr = /^(?:data|aria)-[a-z][a-z0-9-]*$/;
+const eventAttr = /^on[a-z]/i;
+const shadowFlags = new Set([
+  "shadowrootclonable",
+  "shadowrootcustomelementregistry",
+  "shadowrootdelegatesfocus",
+  "shadowrootserializable",
+]);
+
+function attrKind(tag: string, name: string): AttrKind | undefined {
+  if (Object.hasOwn(commonAttrs, name)) return commonAttrs[name];
+  if (dataAriaAttr.test(name)) return "attribute";
+  const key = `${tag}.${name}`;
+  if (Object.hasOwn(elementAttrs, key)) return elementAttrs[key];
+}
+
+const customTag = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/;
+const namePattern = /^[a-zA-Z_]\w*$/;
+const comparison = new Set(["===", "!==", "<", "<=", ">", ">="]);
+const runtimeGlobals = new Set([
+  "Array",
+  "Object",
+  "String",
+  "Symbol",
+  "TypeError",
+]);
+const textPattern = /[&<>\u00a0]/g;
+const attrPattern = /[&<>"\u00a0]/g;
+const entities: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "\u00a0": "&nbsp;",
+};
+// Runtime helpers are emitted on demand: a module only gets those its generated code references.
+const helpers: Record<string, { code: string; needs?: string[] }> = {
+  $isArray: { code: "const $isArray = Array.isArray;" },
+  $string: {
+    code: `function $string(value) {
+  if (typeof value === "string") return value;
+  if (value == null || typeof value === "number" || typeof value === "boolean") return String(value);
+  throw new TypeError("Compiled Hydro SSR values must be strings, numbers, booleans, null or undefined");
+}`,
+  },
+  $html: {
+    code: 'const $html = Symbol.for("hydro-js-integrations/compiled-child-html");',
+  },
+  $rendered: {
+    code: `function $rendered(value) {
+  return { [$html]: value };
+}`,
+    needs: ["$html"],
+  },
+  $children: {
+    code: `function $children(values) {
+  if (!Array.isArray(values)) values = [values];
+  let markup = "";
+  for (let index = 0; index < values.length; index++) {
+    if (!(index in values)) throw new TypeError("Compiled Hydro SSR child lists must be dense arrays");
+    const value = values[index];
+    markup += $isArray(value) ? $children(value)
+      : value && typeof value === "object" && $html in value
+        ? value[$html]
+        : $escape(value);
+  }
+  return markup;
+}`,
+    needs: ["$isArray", "$html", "$escape"],
+  },
+  $escape: {
+    code: `const $textTest = ${/[&<>\u00a0]/};
+const $attrTest = ${/[&<>"\u00a0]/};
+function $escape(value, attribute = false) {
+  if (typeof value !== "string") return $string(value);
+  const first = value.search(attribute ? $attrTest : $textTest);
+  if (first < 0) return value;
+  let last = first;
+  let escaped = value.slice(0, first);
+  for (let index = first; index < value.length; index++) {
+    let entity;
+    switch (value.charCodeAt(index)) {
+      case 38: entity = "&amp;"; break;
+      case 60: entity = "&lt;"; break;
+      case 62: entity = "&gt;"; break;
+      case 160: entity = "&nbsp;"; break;
+      case 34: if (!attribute) continue; entity = "&quot;"; break;
+      default: continue;
+    }
+    escaped += value.slice(last, index) + entity;
+    last = index + 1;
+  }
+  return escaped + value.slice(last);
+}`,
+    needs: ["$string"],
+  },
+  $attribute: {
+    code: `function $attribute(name, value, kind) {
+  if (kind === "hidden" && value === "until-found") return ' hidden="until-found"';
+  if (kind === "boolean" || kind === "hidden") {
+    $string(value);
+    return value ? ' ' + name + '=""' : "";
+  }
+  if (value == null) {
+    if (kind === "attribute") return "";
+    if (kind === "non-nullish") throw new TypeError("Nullish " + name + " is not portable across Hydro DOM backends");
+  }
+  if (kind === "input-type" && (typeof value !== "string" || value !== value.toLowerCase())) {
+    throw new TypeError("Compiled Hydro SSR input.type must be a lowercase string");
+  }
+  return ' ' + name + '="' + $escape(value, true) + '"';
+}`,
+    needs: ["$string", "$escape"],
+  },
+  $attributes: {
+    code: `const $commonAttrs = ${JSON.stringify(commonAttrs)};
+const $elementAttrs = ${JSON.stringify(elementAttrs)};
+const $eventAttr = ${eventAttr};
+const $dataAriaAttr = ${dataAriaAttr};
+function $attributes(tag, props) {
+  let html = "";
+  for (const name of Object.keys(props)) {
+    const value = props[name];
+    if ($eventAttr.test(name)) continue;
+    const key = tag + "." + name;
+    const kind = Object.hasOwn($commonAttrs, name) ? $commonAttrs[name]
+      : $dataAriaAttr.test(name) ? "attribute"
+      : Object.hasOwn($elementAttrs, key) ? $elementAttrs[key]
+      : null;
+    if (!kind) throw new TypeError("Unsupported compiled Hydro SSR attribute " + name);
+    html += $attribute(name, value, kind);
+  }
+  return html;
+}
+`,
+    needs: ["$attribute"],
+  },
+  $childMarkup: {
+    code: `function $childMarkup(value) {
+  if (typeof value !== "string") throw new TypeError("Compiled Hydro SSR child components must return synchronous HTML");
+  return value;
+}`,
+  },
+};
+const helperNames = Object.keys(helpers);
+
+function isWordCode(code: number) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    code === 95 ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function referencesHelper(code: string, name: string) {
+  for (
+    let index = code.indexOf(name);
+    index !== -1;
+    index = code.indexOf(name, index + 1)
+  ) {
+    if (!isWordCode(code.charCodeAt(index + name.length))) return true;
+  }
+  return false;
+}
+
+function runtimePrelude(codes: Iterable<string>) {
+  const used = new Set<string>();
+  const use = (name: string) => {
+    if (used.has(name)) return;
+    used.add(name);
+    helpers[name].needs?.forEach(use);
+  };
+  for (const code of codes) {
+    for (const name of helperNames) {
+      if (!used.has(name) && referencesHelper(code, name)) use(name);
+    }
+  }
+  return Object.entries(helpers)
+    .filter(([name]) => used.has(name))
+    .map(([, { code }]) => `${code}\n`)
+    .join("");
+}
+
+function isString(node: AnyNode | undefined, value: string) {
+  return node?.type === "Literal" && node.value === value;
+}
+
+type Primitive = boolean | number | null | undefined;
+
+// Literals that render verbatim through $string(), so they need neither escaping nor a runtime call.
+function primitive(
+  node: AnyNode,
+  bindings: ReadonlySet<string>,
+): { value: Primitive } | undefined {
+  if (node.type === "Identifier") {
+    return node.name === "undefined" && !bindings.has("undefined")
+      ? { value: undefined }
+      : undefined;
+  }
+  if (node.type !== "Literal") return undefined;
+  const { value } = node;
+  if (
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value)) ||
+    (value === null && node.raw === "null")
+  ) {
+    return { value };
+  }
+}
+
+// Mirrors $attribute() for primitive values; undefined keeps the runtime call (and its runtime errors).
+function staticAttribute(
+  name: string,
+  kind: AttrKind,
+  value: Primitive,
+): string | undefined {
+  if (kind === "boolean" || kind === "hidden")
+    return value ? ` ${name}=""` : "";
+  if (value == null) {
+    if (kind === "attribute") return "";
+    if (kind === "non-nullish") return undefined;
+  }
+  if (kind === "input-type") return undefined;
+  return ` ${name}="${value}"`;
+}
+
+function joinMarkup(pieces: Piece[]) {
+  const terms: string[] = [];
+  let text = "";
+  for (const piece of pieces) {
+    if (typeof piece === "string") text += piece;
+    else {
+      if (text) terms.push(JSON.stringify(text));
+      text = "";
+      terms.push(piece.code);
+    }
+  }
+  if (text) terms.push(JSON.stringify(text));
+  return terms.join(" + ") || '""';
+}
+
+export function compileSSR(source: string, options: CompileSSROptions): string {
+  return compileSSRModule(source, options, { sourceMap: false }).code;
+}
+
+export function compileSSRModule(
+  source: string,
+  { entries, filename, dataHelpers }: CompileSSROptions,
+  { jsx = false, onlyExports = false, sourceMap = true } = {},
+) {
+  if (!entries.length || new Set(entries).size !== entries.length) {
+    throw new TypeError("Hydro SSR compilation requires unique entry names");
+  }
+
+  const { body } = parse(source, {
+    ecmaVersion: "latest",
+    sourceType: "module",
+  });
+  const declarations = new Map<string, FunctionDeclaration>();
+  const compiled = new Map<string, { params: string[]; code: string } | null>();
+  const moduleBindings = new Set<string>();
+  const exported = new Map<string, string>();
+  const constants = new Map<AnyNode, string>();
+  const preservedImports = new Set<AnyNode>();
+  const componentImports = new Set<string>();
+  const helperImports = new Set<string>();
+  const jsxFileNames = new Set<string>();
+  let importedFactory: string | undefined;
+
+  function unsupported(
+    node: AnyNode | null | undefined,
+    reason: string,
+  ): never {
+    const position = node && getLineInfo(source, node.start);
+    const location = position ? `:${position.line}:${position.column + 1}` : "";
+    throw new UnsupportedSSRSource(
+      `${filename ?? "Hydro SSR"}${location}: unsupported ${reason}`,
+    );
+  }
+
+  function concatenate(pieces: Piece[]) {
+    for (const piece of pieces) {
+      if (typeof piece !== "string" && piece.boundary) {
+        unsupported(piece.boundary, "await in a conditional or mapped child");
+      }
+    }
+    return joinMarkup(pieces);
+  }
+
+  function branchCode(emit: Emit, node: AnyNode, context: Context) {
+    const pieces: Piece[] = [];
+    emit(node, context, pieces);
+    return concatenate(pieces);
+  }
+
+  function childCode(node: AnyNode, context: Context) {
+    return branchCode(child, node, context);
+  }
+
+  function streamMarkup(pieces: Piece[]) {
+    const statements = [];
+    let start = 0;
+    for (const [index, piece] of pieces.entries()) {
+      if (typeof piece === "string" || !piece.boundary) continue;
+      if (index > start) {
+        statements.push(`yield ${joinMarkup(pieces.slice(start, index))};`);
+      }
+      start = index;
+    }
+    if (start < pieces.length) {
+      statements.push(`yield ${joinMarkup(pieces.slice(start))};`);
+    }
+    return statements.map((statement) => `  ${statement}`).join("\n");
+  }
+
+  function binding(node: AnyNode | null) {
+    if (node?.type !== "Identifier" || !namePattern.test(node.name)) {
+      unsupported(node, "binding");
+    }
+    return node.name;
+  }
+
+  function dataBinding(
+    node: AnyNode,
+    names: Set<string>,
+    childBindings?: Set<string>,
+  ): string {
+    if (node.type === "ObjectPattern") {
+      const properties = node.properties.map((prop) => {
+        if (prop.type !== "Property" || prop.computed) {
+          unsupported(prop, "destructured prop");
+        }
+        const key =
+          prop.key.type === "Identifier"
+            ? prop.key.name
+            : prop.key.type === "Literal" && typeof prop.key.value === "string"
+              ? prop.key.value
+              : unsupported(prop.key, "destructured prop name");
+        const value = dataBinding(prop.value, names, childBindings);
+        if (key === "children" && prop.value.type === "Identifier") {
+          childBindings?.add(prop.value.name);
+        }
+        return `${JSON.stringify(key)}: ${value}`;
+      });
+      return `{ ${properties.join(", ")} }`;
+    }
+    const name = binding(node);
+    if (name === "h" || name === "template" || name === importedFactory) {
+      unsupported(node, "data binding shadows a renderer intrinsic");
+    }
+    if (names === moduleBindings && runtimeGlobals.has(name)) {
+      unsupported(node, "module binding shadows a renderer built-in");
+    }
+    names.add(name);
+    return name;
+  }
+
+  function declarationOf(statement: AnyNode) {
+    return statement.type === "ExportNamedDeclaration" ||
+      statement.type === "ExportDefaultDeclaration"
+      ? statement.declaration
+      : statement;
+  }
+
+  function defineConstants(
+    node: Extract<AnyNode, { type: "VariableDeclaration" }>,
+    context: Context & { bindings: Set<string> },
+  ) {
+    if (node.kind !== "const") {
+      unsupported(node, "variable declaration (expected const)");
+    }
+    const values = node.declarations.map(({ id, init }) => {
+      if (!init) unsupported(id, "uninitialized constant");
+      const value = valueCode(init, context);
+      return `${dataBinding(id, context.bindings)} = ${value}`;
+    });
+    return `const ${values.join(", ")};`;
+  }
+
+  function preserveImport(
+    statement: Extract<AnyNode, { type: "ImportDeclaration" }>,
+  ) {
+    const source = statement.source.value;
+    if (
+      typeof source !== "string" ||
+      statement.attributes.length ||
+      !statement.specifiers.length
+    )
+      return false;
+    const queryIndex = source.indexOf("?");
+    const query =
+      queryIndex < 0 ? null : new URLSearchParams(source.slice(queryIndex + 1));
+    const selected =
+      /^\.\.?\//.test(source) && !query?.has("fallback")
+        ? query?.get("hydro-ssr")
+        : null;
+    const allowed =
+      selected?.split(",") ??
+      (dataHelpers && Object.hasOwn(dataHelpers, source)
+        ? dataHelpers[source]
+        : undefined);
+    if (!allowed) return false;
+    const imports = selected ? componentImports : helperImports;
+    for (const specifier of statement.specifiers) {
+      const name =
+        specifier.type === "ImportDefaultSpecifier"
+          ? "default"
+          : specifier.type === "ImportSpecifier" &&
+              specifier.imported.type === "Identifier"
+            ? specifier.imported.name
+            : null;
+      if (!name || !allowed.includes(name)) {
+        unsupported(specifier, "import binding");
+      }
+      const local = binding(specifier.local);
+      if (local === "h" || local === "template") {
+        unsupported(specifier, "import binding shadows a renderer intrinsic");
+      }
+      if (runtimeGlobals.has(local)) {
+        unsupported(specifier, "import binding shadows a renderer built-in");
+      }
+      imports.add(local);
+    }
+    preservedImports.add(statement);
+    return true;
+  }
+
+  for (const statement of body) {
+    if (statement.type === "EmptyStatement") continue;
+    if (
+      jsx &&
+      statement.type === "VariableDeclaration" &&
+      statement.kind === "var" &&
+      statement.declarations.every(
+        ({ id, init }) =>
+          id.type === "Identifier" &&
+          /^_jsxFileName\d*$/.test(id.name) &&
+          init?.type === "Literal" &&
+          typeof init.value === "string",
+      )
+    ) {
+      for (const { id } of statement.declarations) {
+        jsxFileNames.add(binding(id));
+      }
+      continue;
+    }
+    if (statement.type === "ImportDeclaration") {
+      if (statement.source.value !== "hydro-js" && preserveImport(statement)) {
+        continue;
+      }
+      const [specifier] = statement.specifiers;
+      if (
+        importedFactory !== undefined ||
+        statement.source.value !== "hydro-js" ||
+        statement.attributes.length !== 0 ||
+        statement.specifiers.length !== 1 ||
+        specifier.type !== "ImportSpecifier" ||
+        specifier.imported.type !== "Identifier" ||
+        specifier.imported.name !== "h"
+      ) {
+        unsupported(
+          statement,
+          'import (expected a named h import from "hydro-js")',
+        );
+      }
+      importedFactory = binding(specifier.local);
+      if (importedFactory === "template") {
+        unsupported(specifier, "factory name");
+      }
+      continue;
+    }
+    if (
+      statement.type === "ExportNamedDeclaration" &&
+      !statement.declaration &&
+      !statement.source
+    ) {
+      for (const specifier of statement.specifiers) {
+        if (
+          specifier.local.type !== "Identifier" ||
+          specifier.exported.type !== "Identifier"
+        ) {
+          unsupported(specifier, "export name");
+        }
+        exported.set(specifier.exported.name, specifier.local.name);
+      }
+      continue;
+    }
+    const node = declarationOf(statement);
+    if (
+      statement.type === "ExportDefaultDeclaration" &&
+      node?.type === "Identifier"
+    ) {
+      exported.set("default", node.name);
+      continue;
+    }
+    if (node?.type === "VariableDeclaration" && node.kind === "const") {
+      constants.set(
+        statement,
+        defineConstants(node, { bindings: moduleBindings, template: false }),
+      );
+      continue;
+    }
+    if (node?.type !== "FunctionDeclaration") {
+      unsupported(statement, "module statement");
+    }
+    if (!node.id) unsupported(node, "anonymous component declaration");
+    const name = binding(node.id);
+    if (name === "h" || name === "template") {
+      unsupported(node, "component name");
+    }
+    declarations.set(name, node);
+    if (statement.type === "ExportDefaultDeclaration") {
+      exported.set("default", name);
+    } else if (statement.type === "ExportNamedDeclaration") {
+      exported.set(name, name);
+    }
+  }
+  if (jsx) importedFactory ??= "h";
+
+  function isJSXMetadata(name: string, value: AnyNode): boolean {
+    if (!jsx) return false;
+    if (name === "__self") return value.type === "ThisExpression";
+    return (
+      name === "__source" &&
+      value.type === "ObjectExpression" &&
+      value.properties.every((prop) => {
+        if (
+          prop.type !== "Property" ||
+          prop.computed ||
+          prop.kind !== "init" ||
+          prop.method ||
+          prop.key.type !== "Identifier"
+        )
+          return false;
+        if (prop.key.name === "fileName") {
+          return (
+            (prop.value.type === "Identifier" &&
+              jsxFileNames.has(prop.value.name)) ||
+            (prop.value.type === "Literal" &&
+              typeof prop.value.value === "string")
+          );
+        }
+        return (
+          (prop.key.name === "lineNumber" ||
+            prop.key.name === "columnNumber") &&
+          prop.value.type === "Literal" &&
+          typeof prop.value.value === "number"
+        );
+      })
+    );
+  }
+
+  function valueCode(node: AnyNode, context: Context): string {
+    const { bindings } = context;
+    if (node.type === "Literal") {
+      if (
+        node.value === null ||
+        typeof node.value === "string" ||
+        typeof node.value === "boolean"
+      ) {
+        return JSON.stringify(node.value);
+      }
+      if (typeof node.value === "number" && Number.isFinite(node.value)) {
+        return `(${node.value})`;
+      }
+    }
+    if (
+      node.type === "UnaryExpression" &&
+      (node.operator === "-" || node.operator === "+") &&
+      node.argument.type === "Literal" &&
+      typeof node.argument.value === "number"
+    ) {
+      return `(${node.operator}${valueCode(node.argument, context)})`;
+    }
+    if (
+      node.type === "UnaryExpression" &&
+      (node.operator === "!" || node.operator === "typeof")
+    ) {
+      return `(${node.operator} ${valueCode(node.argument, context)})`;
+    }
+    if (
+      (node.type === "BinaryExpression" && comparison.has(node.operator)) ||
+      node.type === "LogicalExpression"
+    ) {
+      return `(${valueCode(node.left, context)} ${node.operator} ${valueCode(
+        node.right,
+        context,
+      )})`;
+    }
+    if (node.type === "ConditionalExpression") {
+      return `(${valueCode(node.test, context)} ? ${valueCode(
+        node.consequent,
+        context,
+      )} : ${valueCode(node.alternate, context)})`;
+    }
+    if (node.type === "ObjectExpression") {
+      return `({ ${node.properties
+        .map((prop) => {
+          if (prop.type === "SpreadElement") {
+            return `...${valueCode(prop.argument, context)}`;
+          }
+          if (
+            prop.type !== "Property" ||
+            prop.computed ||
+            prop.method ||
+            prop.kind !== "init"
+          ) {
+            unsupported(prop, "object expression property");
+          }
+          const key =
+            prop.key.type === "Identifier"
+              ? prop.key.name
+              : prop.key.type === "Literal" &&
+                  (typeof prop.key.value === "string" ||
+                    typeof prop.key.value === "number")
+                ? String(prop.key.value)
+                : unsupported(prop.key, "object expression key");
+          if (key === "__proto__") {
+            unsupported(prop.key, "object expression key");
+          }
+          return `${JSON.stringify(key)}: ${valueCode(prop.value, context)}`;
+        })
+        .join(", ")} })`;
+    }
+    if (node.type === "TemplateLiteral") {
+      return `(${node.quasis
+        .flatMap((part, index) => {
+          const text = JSON.stringify(part.value.cooked);
+          return index < node.expressions.length
+            ? [text, `$string(${valueCode(node.expressions[index], context)})`]
+            : [text];
+        })
+        .join(" + ")})`;
+    }
+    if (
+      node.type === "CallExpression" &&
+      !node.optional &&
+      node.callee.type === "Identifier" &&
+      helperImports.has(node.callee.name) &&
+      !bindings.has(node.callee.name)
+    ) {
+      return `${node.callee.name}(${node.arguments
+        .map((argument) => valueCode(argument, context))
+        .join(", ")})`;
+    }
+    if (node.type === "Identifier") {
+      if (bindings.has(node.name)) return node.name;
+      if (node.name === "undefined") return "(void 0)";
+    }
+    if (
+      node.type === "MemberExpression" &&
+      !node.computed &&
+      !node.optional &&
+      node.property.type === "Identifier" &&
+      namePattern.test(node.property.name)
+    ) {
+      return `${valueCode(node.object, context)}.${node.property.name}`;
+    }
+    return unsupported(node, "data expression");
+  }
+
+  function escape(node: AnyNode, context: Context, attribute = false): Piece {
+    if (node.type === "Literal" && typeof node.value === "string") {
+      return node.value.replace(
+        attribute ? attrPattern : textPattern,
+        (character) => entities[character],
+      );
+    }
+    const literal = primitive(node, context.bindings);
+    if (literal) return String(literal.value);
+    return {
+      code: `$escape(${valueCode(node, context)}${attribute ? ", true" : ""})`,
+    };
+  }
+
+  function attributes(
+    tag: string,
+    props: AnyNode | undefined,
+    context: Context,
+    out: Piece[],
+  ): void {
+    if (
+      tag !== "template" &&
+      props?.type === "Literal" &&
+      props.value === null
+    ) {
+      return;
+    }
+    if (props?.type !== "ObjectExpression") {
+      unsupported(props, "attributes");
+    }
+    const hasSpread =
+      tag !== "template" &&
+      props.properties.some((prop) => prop.type === "SpreadElement");
+    const spreadProperties: string[] = [];
+    const seen = new Set<string>();
+    for (const prop of props.properties) {
+      if (hasSpread && prop.type === "SpreadElement") {
+        spreadProperties.push(`...${valueCode(prop.argument, context)}`);
+        continue;
+      }
+      if (
+        prop.type !== "Property" ||
+        prop.computed ||
+        prop.method ||
+        prop.kind !== "init"
+      ) {
+        unsupported(prop, "attribute syntax");
+      }
+      const name =
+        prop.key.type === "Identifier"
+          ? prop.key.name
+          : prop.key.type === "Literal"
+            ? prop.key.value
+            : null;
+      if (typeof name !== "string") unsupported(prop, "attribute name");
+      if (isJSXMetadata(name, prop.value)) continue;
+      if (tag !== "template" && eventAttr.test(name)) {
+        if (
+          prop.value.type !== "ArrowFunctionExpression" &&
+          prop.value.type !== "FunctionExpression"
+        ) {
+          valueCode(prop.value, context);
+        }
+        continue;
+      }
+      const kind =
+        tag === "template"
+          ? name === "shadowrootmode" && isString(prop.value, "open")
+            ? "property"
+            : shadowFlags.has(name)
+              ? "boolean"
+              : undefined
+          : attrKind(tag, name);
+      if (!kind || (!hasSpread && seen.has(name))) {
+        unsupported(prop, `attribute ${name}`);
+      }
+      if (
+        kind === "input-type" &&
+        prop.value.type === "Literal" &&
+        (typeof prop.value.value !== "string" ||
+          prop.value.value !== prop.value.value.toLowerCase())
+      ) {
+        unsupported(prop.value, "input.type (expected a lowercase string)");
+      }
+      if (hasSpread) {
+        spreadProperties.push(
+          `${JSON.stringify(name)}: ${valueCode(prop.value, context)}`,
+        );
+        continue;
+      }
+      seen.add(name);
+      if (
+        prop.value.type === "Literal" &&
+        typeof prop.value.value === "string"
+      ) {
+        if (kind === "boolean" || kind === "hidden") {
+          if (kind === "hidden" && prop.value.value === "until-found") {
+            out.push(' hidden="until-found"');
+          } else if (prop.value.value) out.push(` ${name}=""`);
+          continue;
+        }
+        out.push(` ${name}="`, escape(prop.value, context, true), '"');
+        continue;
+      }
+      const literal = primitive(prop.value, context.bindings);
+      const html = literal && staticAttribute(name, kind, literal.value);
+      if (html !== undefined) {
+        if (html) out.push(html);
+        continue;
+      }
+      out.push({
+        code: `$attribute(${JSON.stringify(name)}, ${valueCode(
+          prop.value,
+          context,
+        )}, ${JSON.stringify(kind)})`,
+      });
+    }
+    if (tag === "template" && !seen.has("shadowrootmode")) {
+      unsupported(
+        props,
+        'shadow template attributes (expected shadowrootmode: "open")',
+      );
+    }
+    if (!hasSpread) return;
+    out.push({
+      code: `$attributes(${JSON.stringify(tag)}, { ${spreadProperties.join(
+        ", ",
+      )} })`,
+    });
+  }
+
+  function conditional(
+    node: Extract<AnyNode, { type: "ConditionalExpression" }>,
+    context: Context,
+    emit: Emit,
+    out: Piece[],
+  ): void {
+    const testCode = valueCode(node.test, context);
+    const yes = branchCode(emit, node.consequent, context);
+    const no = branchCode(emit, node.alternate, context);
+    out.push({ code: `(${testCode} ? ${yes} : ${no})` });
+  }
+
+  function isMapCall(node: AnyNode): node is Extract<
+    AnyNode,
+    { type: "CallExpression" }
+  > & {
+    callee: Extract<AnyNode, { type: "MemberExpression" }>;
+  } {
+    return (
+      node.type === "CallExpression" &&
+      !node.optional &&
+      node.callee.type === "MemberExpression" &&
+      !node.callee.computed &&
+      !node.callee.optional &&
+      node.callee.property.type === "Identifier" &&
+      node.callee.property.name === "map"
+    );
+  }
+
+  function list(node: AnyNode, context: Context, out: Piece[]): void {
+    if (node.type === "ConditionalExpression") {
+      conditional(node, context, list, out);
+    } else if (node.type === "ArrayExpression") {
+      for (const item of node.elements) {
+        if (!item) unsupported(node, "sparse child list");
+        child(item, context, out, false, true);
+      }
+    } else if (node.type === "Identifier" || node.type === "MemberExpression") {
+      out.push({ code: `$children(${valueCode(node, context)})` });
+    } else {
+      out.push({ code: mappedChildren(node, context, childCode) });
+    }
+  }
+
+  function mappedChildren(
+    node: AnyNode,
+    context: Context,
+    emit: (item: AnyNode, scope: Context) => string,
+    asArray = false,
+  ) {
+    if (!isMapCall(node) || node.arguments.length !== 1) {
+      unsupported(node, "child list");
+    }
+    const callback = node.arguments[0];
+    if (
+      callback.type !== "ArrowFunctionExpression" ||
+      callback.async ||
+      callback.params.length < 1 ||
+      callback.params.length > 2 ||
+      callback.body.type === "BlockStatement"
+    ) {
+      unsupported(callback, "list callback");
+    }
+    const items = valueCode(node.callee.object, context);
+    const bindings = new Set(context.bindings);
+    const params = callback.params.map((param) => dataBinding(param, bindings));
+    const value = emit(callback.body, { ...context, bindings });
+    const [item, index] = params;
+    const indexBinding = index ? ` const ${index} = $index;` : "";
+    const append = asArray ? `$result.push(${value});` : `$result += ${value};`;
+    return `(() => {
+    const $items = ${items};
+    if (!$isArray($items)) throw new TypeError("Compiled Hydro SSR child lists must be dense arrays");
+    let $result = ${asArray ? "[]" : '""'};
+    const $length = $items.length;
+    for (let $index = 0; $index < $length; $index++) {
+      if (!($index in $items)) throw new TypeError("Compiled Hydro SSR child lists must be dense arrays");
+      const ${item} = $items[$index];${indexBinding}
+      ${append}
+    }
+    return $result;
+  })()`;
+  }
+
+  function jsxProps(
+    props: AnyNode | undefined,
+    context: Context,
+    children: AnyNode[],
+  ): string {
+    if (!props || (props.type === "Literal" && props.value === null)) {
+      return `{ children: ${jsxChildren(children, context)} }`;
+    }
+    if (props.type !== "ObjectExpression") {
+      return `{ ...${valueCode(props, context)}, children: ${jsxChildren(children, context)} }`;
+    }
+    const properties = props.properties.map((prop) => {
+      if (prop.type === "SpreadElement") {
+        return `...${valueCode(prop.argument, context)}`;
+      }
+      if (
+        prop.type !== "Property" ||
+        prop.computed ||
+        prop.method ||
+        prop.kind !== "init"
+      ) {
+        unsupported(prop, "JSX component prop");
+      }
+      const key =
+        prop.key.type === "Identifier"
+          ? prop.key.name
+          : prop.key.type === "Literal" && typeof prop.key.value === "string"
+            ? prop.key.value
+            : unsupported(prop.key, "JSX component prop name");
+      if (key === "__proto__") unsupported(prop.key, "JSX component prop name");
+      return isJSXMetadata(key, prop.value)
+        ? null
+        : `${JSON.stringify(key)}: ${valueCode(prop.value, context)}`;
+    });
+    return `{ ${[
+      ...properties.filter((prop) => prop !== null),
+      `children: ${jsxChildren(children, context)}`,
+    ].join(", ")} }`;
+  }
+
+  function jsxChild(node: AnyNode, context: Context): string {
+    if (node.type === "ConditionalExpression") {
+      return `(${valueCode(node.test, context)} ? ${jsxChild(
+        node.consequent,
+        context,
+      )} : ${jsxChild(node.alternate, context)})`;
+    }
+    if (node.type === "ArrayExpression") {
+      return jsxChildren(
+        node.elements.map(
+          (item) => item ?? unsupported(node, "sparse child list"),
+        ),
+        context,
+      );
+    }
+    if (isMapCall(node)) return mappedChildren(node, context, jsxChild, true);
+    if (
+      node.type === "CallExpression" &&
+      !(
+        node.callee.type === "Identifier" &&
+        helperImports.has(node.callee.name) &&
+        !context.bindings.has(node.callee.name)
+      )
+    ) {
+      return `$rendered(${childCode(node, context)})`;
+    }
+    return valueCode(node, context);
+  }
+
+  function jsxChildren(children: AnyNode[], context: Context): string {
+    const values = children.map((item) =>
+      item.type === "SpreadElement"
+        ? `...${jsxChild(item.argument, context)}`
+        : jsxChild(item, context),
+    );
+    return `[${values.join(", ")}]`;
+  }
+
+  function child(
+    node: AnyNode,
+    context: Context,
+    out: Piece[],
+    shadowAllowed = false,
+    listAllowed = false,
+  ): void {
+    if (node.type === "SpreadElement") {
+      return list(node.argument, context, out);
+    }
+    if (node.type === "ConditionalExpression") {
+      return conditional(
+        node,
+        context,
+        (branch, scope, branchOut) =>
+          child(branch, scope, branchOut, false, listAllowed),
+        out,
+      );
+    }
+    if (listAllowed && (node.type === "ArrayExpression" || isMapCall(node))) {
+      return list(node, context, out);
+    }
+    if (node.type === "AwaitExpression" && context.stream) {
+      out.push({
+        code: `$escape(await ${valueCode(node.argument, context)})`,
+        boundary: node,
+      });
+      return;
+    }
+    if (node.type === "Identifier" && context.childBindings?.has(node.name)) {
+      out.push({ code: `$children(${node.name})` });
+      return;
+    }
+    if (node.type !== "CallExpression") {
+      out.push(escape(node, context));
+      return;
+    }
+    if (node.optional || node.callee.type !== "Identifier") {
+      unsupported(node, "child call");
+    }
+
+    const { name } = node.callee;
+    if (helperImports.has(name) && !context.bindings.has(name)) {
+      out.push(escape(node, context));
+      return;
+    }
+    if (name === "template" && context.template) {
+      const [props, ...children] = node.arguments;
+      if (!shadowAllowed) {
+        unsupported(
+          node,
+          "shadow template (expected the first child of a custom-element host)",
+        );
+      }
+      out.push("<template");
+      attributes("template", props, context, out);
+      out.push(">");
+      for (const item of children) child(item, context, out);
+      out.push("</template>");
+      return;
+    }
+    const factory = importedFactory ?? "h";
+    if (name === factory) {
+      const [tag, props, ...children] = node.arguments;
+      if (tag?.type === "ObjectExpression") {
+        const [property] = tag.properties;
+        if (
+          node.arguments.length !== 1 ||
+          tag.properties.length !== 1 ||
+          property.type !== "Property" ||
+          property.computed ||
+          property.method ||
+          property.kind !== "init" ||
+          !(
+            (property.key.type === "Identifier" &&
+              property.key.name === "children") ||
+            isString(property.key, "children")
+          )
+        ) {
+          unsupported(node, "fragment (expected h({ children: [...] }))");
+        }
+        return list(property.value, context, out);
+      }
+      if (tag?.type === "Identifier" && tag.name === factory) {
+        if (props?.type !== "Literal" || props.value !== null) {
+          unsupported(node, "fragment props (expected null)");
+        }
+        for (const item of children) child(item, context, out, false, true);
+        return;
+      }
+      if (importedFactory && tag?.type === "Identifier") {
+        if (context.bindings.has(tag.name)) {
+          unsupported(tag, "dynamic JSX component");
+        }
+        if (componentImports.has(tag.name)) {
+          out.push({
+            code: `$childMarkup(${tag.name}(${jsxProps(props, context, children)}))`,
+          });
+          return;
+        }
+        if (component(tag.name, node).length > 1) {
+          unsupported(node, "JSX component arity");
+        }
+        out.push({
+          code: `$render_${tag.name}(${jsxProps(props, context, children)})`,
+        });
+        return;
+      }
+      if (
+        tag?.type !== "Literal" ||
+        typeof tag.value !== "string" ||
+        (!tags.has(tag.value) &&
+          !voidTags.has(tag.value) &&
+          !customTag.test(tag.value))
+      ) {
+        unsupported(node, "element tag");
+      }
+      const tagName = tag.value;
+      out.push(`<${tagName}`);
+      attributes(tagName, props, context, out);
+      out.push(">");
+      if (voidTags.has(tagName)) {
+        if (children.length) {
+          unsupported(node, `children on void element ${tagName}`);
+        }
+        return;
+      }
+      const shadowHost = customTag.test(tagName);
+      for (let index = 0; index < children.length; index++) {
+        child(children[index], context, out, index === 0 && shadowHost, true);
+      }
+      out.push(`</${tagName}>`);
+      return;
+    }
+
+    if (context.bindings.has(name)) unsupported(node, "dynamic component");
+    if (componentImports.has(name)) {
+      const args = node.arguments.map((argument) =>
+        valueCode(argument, context),
+      );
+      out.push({ code: `$childMarkup(${name}(${args.join(", ")}))` });
+      return;
+    }
+    const params = component(name, node);
+    if (params.length !== node.arguments.length) {
+      unsupported(node, "component arity");
+    }
+    const args = params.flatMap((param, index) => {
+      const argument = node.arguments[index];
+      if (param !== "h" && param !== "template") {
+        return valueCode(argument, context);
+      }
+      if (
+        argument.type !== "Identifier" ||
+        argument.name !== param ||
+        (param === "template" && !context.template)
+      ) {
+        unsupported(argument, `component ${param} argument`);
+      }
+      return [];
+    });
+    out.push({ code: `$render_${name}(${args.join(", ")})` });
+  }
+
+  function component(name: string, reference?: AnyNode): string[] {
+    const declaration = declarations.get(name);
+    if (reference && declaration?.async) {
+      unsupported(reference, "streaming child component");
+    }
+    const existing = compiled.get(name);
+    if (existing === null) unsupported(reference, "recursive component");
+    if (existing) return existing.params;
+
+    const statements = declaration?.body.body;
+    const returned = statements?.at(-1);
+    if (
+      !declaration ||
+      declaration.generator ||
+      returned?.type !== "ReturnStatement" ||
+      !returned.argument
+    ) {
+      unsupported(
+        reference ?? declaration,
+        `component ${name} (expected a single return)`,
+      );
+    }
+    const [first, second] = declaration.params;
+    if (
+      !importedFactory &&
+      (first?.type !== "Identifier" || first.name !== "h")
+    ) {
+      unsupported(
+        declaration,
+        "component parameters (expected h, optional template, then data)",
+      );
+    }
+    const template =
+      !importedFactory &&
+      second?.type === "Identifier" &&
+      second.name === "template";
+    const injected = importedFactory
+      ? []
+      : template
+        ? ["h", "template"]
+        : ["h"];
+    const bindings = new Set<string>();
+    const childBindings = new Set<string>();
+    const values = declaration.params
+      .slice(injected.length)
+      .map((param) => dataBinding(param, bindings, childBindings));
+    const context = {
+      bindings: new Set([...moduleBindings, ...bindings]),
+      template,
+      stream: declaration.async,
+      childBindings,
+    };
+    const locals = statements!
+      .slice(0, -1)
+      .map((statement) => {
+        if (
+          statement.type !== "VariableDeclaration" ||
+          statement.kind !== "const"
+        ) {
+          unsupported(
+            statement,
+            `component ${name} (expected const declarations and a single return)`,
+          );
+        }
+        return `  ${defineConstants(statement, context)}\n`;
+      })
+      .join("");
+    const params = [...injected, ...values];
+    compiled.set(name, null);
+    const pieces: Piece[] = [];
+    child(returned.argument, context, pieces);
+    const result = declaration.async
+      ? streamMarkup(pieces)
+      : `  return ${concatenate(pieces)};`;
+    const code = `${
+      declaration.async ? "async function*" : "function"
+    } $render_${name}(${values.join(", ")}) {\n${locals}${result}\n}`;
+    compiled.set(name, { params, code });
+    return params;
+  }
+
+  const selected = entries.map((name) => {
+    if (onlyExports && !exported.has(name)) {
+      throw new SyntaxError(
+        `${filename ?? "Hydro SSR"}: ${name} is not an exported component`,
+      );
+    }
+    const local = exported.get(name) ?? name;
+    component(local);
+    return { local: `$render_${local}`, name };
+  });
+  const magic = new MagicString(source, { filename });
+  let end = 0;
+  for (const statement of body) {
+    magic.remove(end, statement.start);
+    end = statement.end;
+    const node = declarationOf(statement);
+    const renderer =
+      node?.type === "FunctionDeclaration" &&
+      node.id &&
+      compiled.get(node.id.name);
+    if (renderer) magic.overwrite(statement.start, end, `${renderer.code}\n\n`);
+    else if (constants.has(statement)) {
+      magic.overwrite(statement.start, end, `${constants.get(statement)}\n`);
+    } else if (preservedImports.has(statement)) magic.appendRight(end, "\n");
+    else magic.remove(statement.start, end);
+  }
+  magic.remove(end, source.length);
+  const prelude = runtimePrelude([
+    ...constants.values(),
+    ...Array.from(compiled.values(), (entry) => entry?.code ?? ""),
+  ]);
+  if (prelude) magic.prepend(`${prelude}\n`);
+  for (const local of new Set(selected.map((entry) => entry.local))) {
+    magic.append(
+      `Object.defineProperty(${local}, Symbol.for(${JSON.stringify(
+        compiledSSRKey,
+      )}), { value: true });\n`,
+    );
+  }
+  magic.append(
+    `export { ${selected
+      .map(({ local, name }) => `${local} as ${name}`)
+      .join(", ")} };\n`,
+  );
+  return {
+    code: magic.toString(),
+    map:
+      filename && sourceMap
+        ? magic.generateMap({ source: filename, includeContent: true })
+        : null,
+  };
+}

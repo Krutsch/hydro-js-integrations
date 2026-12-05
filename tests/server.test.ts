@@ -1,8 +1,25 @@
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { findPackageJSON } from "node:module";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { assertPage } from "./ssr-assertions.mjs";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { serveChromiumEntry } from "./fixtures/ssr/chromium-server.mjs";
+import { assertPage, renderers } from "./ssr-assertions.mjs";
+
+const { version }: { version: string } = JSON.parse(
+  readFileSync(findPackageJSON("hydro-js", import.meta.url)!, "utf8"),
+);
+const [major, minor] = version.split(".").map(Number);
+const supportsLinkeDOM = major > 2 || (major === 2 && minor >= 1);
 
 function clearDomGlobals() {
   delete (globalThis as { window?: unknown }).window;
@@ -20,13 +37,13 @@ afterEach(() => {
 });
 
 describe("server integration", () => {
-  it("initializes happy-dom by default and serializes element contents", async () => {
+  it("initializes jsdom by default and serializes element contents", async () => {
     const server = await loadServer();
     const hydro = await server.getLibrary();
 
-    expect(server.getRenderer()).toBe("happy-dom");
+    expect(server.getRenderer()).toBe("jsdom");
     expect(hydro.html`Hello`).toBeInstanceOf(window.Text);
-    expect(window.navigator.userAgent).toContain("HappyDOM");
+    expect(window.navigator.userAgent).toContain("jsdom");
 
     const node = document.createElement("article");
     node.innerHTML = "<h1>Hydro</h1>";
@@ -46,21 +63,30 @@ describe("server integration", () => {
     );
   });
 
-  it.each(["happy-dom", "jsdom"] as const)(
-    "serializes a Bausteine panel after projection with %s",
-    async (renderer) => {
-      const runner = fileURLToPath(
-        new URL("./fixtures/ssr/server-runner.mjs", import.meta.url),
-      );
-      const content = "Discuss the release notes.";
-      const { stdout } = await promisify(execFile)(
-        process.execPath,
-        [runner, renderer, content],
-        { timeout: 5_000 },
-      );
-      assertPage(stdout, content, renderer);
-    },
-  );
+  describe("createServerRenderer", () => {
+    let chromiumEntry: Awaited<ReturnType<typeof serveChromiumEntry>>;
+    beforeAll(async () => {
+      chromiumEntry = await serveChromiumEntry();
+    });
+    afterAll(() => chromiumEntry?.close());
+
+    it.each(renderers)(
+      "serializes a Bausteine panel after projection with %s",
+      async (renderer) => {
+        const runner = fileURLToPath(
+          new URL("./fixtures/ssr/server-runner.mjs", import.meta.url),
+        );
+        const content = "Discuss the release notes.";
+        const { stdout } = await promisify(execFile)(
+          process.execPath,
+          [runner, renderer, content, chromiumEntry.entry],
+          { timeout: 15_000 },
+        );
+        assertPage(stdout, content, renderer);
+      },
+      20_000,
+    );
+  });
 
   it("keeps the current DOM across repeated getLibrary calls", async () => {
     const server = await loadServer();
@@ -77,7 +103,6 @@ describe("server integration", () => {
 
   it("passes jsdom options through and keeps serialization contract consistent", async () => {
     const server = await loadServer();
-    server.setRenderer("jsdom");
 
     await server.getLibrary([
       '<!doctype html><html><head><title>JSDOM</title></head><body><main id="app">SSR</main></body></html>',
@@ -106,6 +131,84 @@ describe("server integration", () => {
     node.append(document.createTextNode("<script>&"));
 
     expect(server.renderToString(node)).toBe("&lt;script&gt;&amp;");
+  });
+
+  it("includes opted-in shadow roots and excludes private roots", async () => {
+    const { createServerRenderer } = await loadServer();
+    const renderer = await createServerRenderer({
+      renderer: "happy-dom",
+      requireSerializableShadowRoots: true,
+      render(_input, { document }) {
+        const host = document.createElement("test-host");
+        host
+          .attachShadow({ mode: "open", serializable: true })
+          .append("Shadow content");
+        const privateHost = document.createElement("test-private");
+        privateHost.attachShadow({ mode: "open" }).append("Private content");
+        document.body.append(host, privateHost);
+      },
+    });
+
+    const html = await renderer.render(undefined);
+    expect(html).toMatch(
+      /<test-host><template shadowrootmode="open"[^>]*>Shadow content<\/template><\/test-host>/,
+    );
+    expect(html).not.toContain("Private content");
+    await renderer.close();
+  });
+
+  it("rejects the default renderer when serializable shadow roots are required", async () => {
+    const { withServerDOM } = await loadServer();
+    await expect(
+      withServerDOM({ requireSerializableShadowRoots: true }, vi.fn()),
+    ).rejects.toThrow("jsdom renderer cannot serialize native shadow roots");
+  });
+
+  it.each(["jsdom", "linkedom"] as const)(
+    "rejects %s when serializable shadow roots are required",
+    async (renderer) => {
+      const { createServerRenderer, withServerDOM } = await loadServer();
+      await expect(
+        createServerRenderer({
+          renderer,
+          requireSerializableShadowRoots: true,
+          render: vi.fn(),
+        }),
+      ).rejects.toThrow(
+        `${renderer} renderer cannot serialize native shadow roots`,
+      );
+      await expect(
+        withServerDOM(
+          { renderer: "happy-dom", requireSerializableShadowRoots: true },
+          ({ serializeRoot }) => serializeRoot(),
+        ),
+      ).resolves.toBe("<head></head><body></body>");
+    },
+  );
+
+  it("renders and resets a LinkeDOM session", async () => {
+    if (!supportsLinkeDOM) {
+      throw new Error(
+        `LinkeDOM requires hydro-js 2.1.0 or later (found ${version}). Run npm ci from the repository root.`,
+      );
+    }
+    const runner = fileURLToPath(
+      new URL("./fixtures/ssr/linkedom-runner.mjs", import.meta.url),
+    );
+    await promisify(execFile)(process.execPath, [runner], { timeout: 5_000 });
+  });
+
+  it("preserves LinkeDOM DocumentFragment subclass construction", async () => {
+    const server = await loadServer();
+    await server.withServerDOM({ renderer: "linkedom" }, ({ window }) => {
+      const Base = window.DocumentFragment;
+      class Derived extends Base {}
+      const fragment = new Derived();
+
+      expect(fragment.nodeType).toBe(11);
+      expect(fragment).toBeInstanceOf(Base);
+      expect(fragment).toBeInstanceOf(Derived);
+    });
   });
 
   it("isolates overlapping server DOM sessions", async () => {
@@ -172,13 +275,16 @@ describe("server integration", () => {
     const server = await loadServer();
     let cleanups = 0;
 
-    await server.withServerDOM({}, ({ document, window, library }) => {
-      document.documentElement.setAttribute("data-request", "first");
-      window.sessionStorage.setItem("request", "first");
-      const node = library.html`<p>First request</p>`;
-      library.onCleanup(() => cleanups++, node);
-      library.render(node, document.body, false);
-    });
+    await server.withServerDOM(
+      { rendererOptions: ["", { url: "https://example.test/" }] },
+      ({ document, window, library }) => {
+        document.documentElement.setAttribute("data-request", "first");
+        window.sessionStorage.setItem("request", "first");
+        const node = library.html`<p>First request</p>`;
+        library.onCleanup(() => cleanups++, node);
+        library.render(node, document.body, false);
+      },
+    );
 
     await server.withServerDOM({}, ({ document, window }) => {
       expect(document.documentElement.hasAttribute("data-request")).toBe(false);
@@ -266,7 +372,10 @@ describe("server integration", () => {
     >["cookieContainer"];
 
     await server.withServerDOM(
-      { rendererOptions: { url: "https://example.test/" } },
+      {
+        renderer: "happy-dom",
+        rendererOptions: { url: "https://example.test/" },
+      },
       ({ window }) => {
         const context = new WindowBrowserContext(
           window as unknown as import("happy-dom").Window,
@@ -362,22 +471,25 @@ describe("server integration", () => {
     const server = await loadServer();
     await server.withServerDOM({}, () => undefined);
 
-    expect(() => server.setRenderer("jsdom")).toThrow(
-      "Server DOM renderer is locked to happy-dom",
+    expect(() => server.setRenderer("happy-dom")).toThrow(
+      "Server DOM renderer is locked to jsdom",
     );
     await expect(
-      server.withServerDOM({ renderer: "jsdom" }, () => undefined),
-    ).rejects.toThrow("Server DOM already initialized with happy-dom");
+      server.withServerDOM({ renderer: "happy-dom" }, () => undefined),
+    ).rejects.toThrow("Server DOM already initialized with jsdom");
   });
 
   it("locks renderer options during concurrent initialization", async () => {
     const server = await loadServer();
-    const first = server.getLibrary({ url: "https://first.example/" });
-    const conflict = server.getLibrary({ url: "https://second.example/" });
+    const first = server.getLibrary(["", { url: "https://first.example/" }]);
+    const conflict = server.getLibrary([
+      "",
+      { url: "https://second.example/" },
+    ]);
     const repeated = server.getLibrary();
 
-    expect(() => server.setRenderer("jsdom")).toThrow(
-      "Server DOM renderer is locked to happy-dom",
+    expect(() => server.setRenderer("happy-dom")).toThrow(
+      "Server DOM renderer is locked to jsdom",
     );
     await expect(conflict).rejects.toThrow("Server DOM already initializing");
     const [library, reusedLibrary] = await Promise.all([first, repeated]);

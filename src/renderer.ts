@@ -1,10 +1,7 @@
 import type { Window } from "happy-dom";
 import type { JSDOM } from "jsdom";
+import type { Renderer, RendererOptions } from "./server.js";
 
-export type Renderer = "happy-dom" | "jsdom";
-export type RendererOptions =
-  | ConstructorParameters<typeof Window>[0]
-  | ConstructorParameters<typeof JSDOM>;
 export type RendererWindow = typeof globalThis.window;
 
 export type RendererSession = {
@@ -50,6 +47,39 @@ const adapters: Record<Renderer, RendererAdapter> = {
         window: dom.window as unknown as RendererWindow,
         ready: Promise.resolve(),
         clearCookies: () => dom.cookieJar.removeAllCookies(),
+      };
+    },
+  },
+  linkedom: {
+    async create(options) {
+      if (options !== undefined) {
+        throw new Error("LinkeDOM does not accept renderer options");
+      }
+      const { parseHTML } = await import("linkedom");
+      const globals: Record<string, unknown> = {};
+      const { window, document } = parseHTML(
+        "<!doctype html><html><head></head><body></body></html>",
+        globals,
+      );
+      const NativeDocumentFragment = window.DocumentFragment;
+      function DocumentFragment(
+        this: InstanceType<typeof NativeDocumentFragment>,
+      ) {
+        const fragment = document.createDocumentFragment();
+        if (new.target && new.target !== DocumentFragment) {
+          Object.setPrototypeOf(fragment, new.target.prototype);
+        }
+        return fragment;
+      }
+      DocumentFragment.prototype = NativeDocumentFragment.prototype;
+      globals.DocumentFragment = DocumentFragment;
+
+      return {
+        window: window as unknown as RendererWindow,
+        ready: Promise.resolve(),
+        clearCookies: async () => {
+          Reflect.deleteProperty(document, "cookie");
+        },
       };
     },
   },

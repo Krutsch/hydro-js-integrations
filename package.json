@@ -1,13 +1,18 @@
 {
   "name": "hydro-js-integrations",
-  "version": "1.0.5",
-  "description": "Integrations for Vite and Astro and more TBC",
+  "version": "2.0.0",
+  "description": "Integrations for Vite and Astro, and more",
   "type": "module",
   "exports": {
     "./server": {
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js",
       "default": "./dist/server.js"
+    },
+    "./compiler": {
+      "types": "./dist/compiler.d.ts",
+      "import": "./dist/compiler.js",
+      "default": "./dist/compiler.js"
     },
     "./vite": {
       "types": "./dist/vite.d.ts",
@@ -32,12 +37,16 @@
   },
   "scripts": {
     "build": "tsc",
+    "build:test": "npm run build && node tests/fixtures/ssr/generate.mjs",
     "prepack": "npm run build",
-    "test": "npm run test:vitest && npm run test:deno && npm run test:browser && npm run typecheck",
+    "test": "npm run build:test && npm run test:vitest:built && npm run test:deno:built && npm run test:browser:built && npm run typecheck",
     "test:ci": "npm test",
-    "test:vitest": "npm run build && vitest run --dir tests",
-    "test:browser": "npm run build && node --test tests/panel.browser.mjs",
-    "test:deno": "npm run build && deno test --config tests/deno/deno.json --frozen --allow-env --allow-read tests/deno",
+    "test:vitest": "npm run build:test && vitest run --dir tests",
+    "test:vitest:built": "vitest run --dir tests",
+    "test:browser": "npm run build:test && node --test tests/*.browser.mjs",
+    "test:browser:built": "node --test tests/*.browser.mjs",
+    "test:deno": "npm run build:test && node tests/run-deno-tests.mjs",
+    "test:deno:built": "node tests/run-deno-tests.mjs",
     "typecheck": "tsc --noEmit"
   },
   "repository": {
@@ -64,7 +73,7 @@
     "@types/node": "^26.6.11",
     "astro": "^7.4.14",
     "bausteine": "^1.4.5",
-    "hydro-js": "^2.0.0",
+    "hydro-js": "^2.1.1",
     "next": "^16.5.0",
     "playwright": "^1.65.2",
     "react": "^19.3.1",
@@ -74,9 +83,11 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
+    "acorn": "8.19.0",
     "es-module-lexer": "^3.0.5",
     "happy-dom": "^21.0.4",
     "jsdom": "^31.0.1",
+    "linkedom": "^0.18.15",
     "magic-string": "^1.4.5"
   },
   "allowScripts": {
@@ -88,6 +99,15 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "hydro-js": "^2.0.0"
+    "hydro-js": "^2.1.1",
+    "playwright": "^1.65.2"
+  },
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
   }
 }

@@ -67,7 +67,7 @@ describe("Astro client hydrator", () => {
     expect(host.innerHTML).toBe("");
   });
 
-  it("hydrates SSR islands into a display-contents placeholder", async () => {
+  it("replaces an incompatible SSR island root", async () => {
     const createHydrator = await loadHydrator();
     const host = createHost();
     host.setAttribute("ssr", "");
@@ -78,6 +78,141 @@ describe("Astro client hydrator", () => {
     expect(host.querySelector('[data-client="Client"]')?.textContent).toBe(
       "Client",
     );
+  });
+
+  it("adopts an equivalent SSR root without moving its focused input", async () => {
+    const createHydrator = await loadHydrator();
+    const host = createHost();
+    const markup = '<section><input value="Original"></section>';
+    host.setAttribute("ssr", "");
+    host.innerHTML = markup;
+    const root = host.firstElementChild!;
+    const input = host.querySelector("input")!;
+    input.focus();
+    input.value = "Edited before hydration";
+
+    await createHydrator(host)(
+      () => {
+        const template = document.createElement("template");
+        template.innerHTML = markup;
+        return template.content.firstElementChild!;
+      },
+      {},
+      {},
+    );
+
+    expect(host.firstElementChild).toBe(root);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("Edited before hydration");
+    host.dispatchEvent(new Event("astro:unmount"));
+    expect(host.childNodes).toHaveLength(0);
+  });
+
+  it("keeps pre-hydration changes when the client installs an input handler", async () => {
+    const createHydrator = await loadHydrator();
+    const { h } = await import("hydro-js");
+    const host = createHost();
+    host.setAttribute("ssr", "");
+    host.innerHTML =
+      '<details open><summary>Notes</summary><input value="Original"><input type="checkbox"></details>';
+    const original = host.querySelector<HTMLInputElement>("input")!;
+    original.value = "Edited";
+    original.focus();
+    original.setSelectionRange(1, 4);
+    host.querySelector<HTMLInputElement>("input[type=checkbox]")!.checked =
+      true;
+    const oninput = vi.fn();
+
+    await createHydrator(host)(
+      () =>
+        h(
+          "details",
+          null,
+          h("summary", null, "Notes"),
+          h("input", { value: "Original", oninput }),
+          h("input", { type: "checkbox" }),
+        ),
+      {},
+      {},
+    );
+
+    const input = host.querySelector<HTMLInputElement>("input")!;
+    expect(host.querySelector("details")?.open).toBe(true);
+    const library = await import("hydro-js");
+    if ("hydrate" in library) expect(input).toBe(original);
+    expect(
+      host.querySelector<HTMLInputElement>("input[type=checkbox]")?.checked,
+    ).toBe(true);
+    expect(input.value).toBe("Edited");
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 4]);
+    input.dispatchEvent(new Event("input"));
+    expect(oninput).toHaveBeenCalledTimes(1);
+  });
+
+  it("installs reactive bindings even when the SSR output matches", async () => {
+    const createHydrator = await loadHydrator();
+    const library = await import("hydro-js");
+    const { h, reactive, setGlobalSchedule, unset } = library;
+    setGlobalSchedule(false);
+    const host = createHost();
+    host.setAttribute("ssr", "");
+    host.innerHTML = "<p>Original</p>";
+    const original = host.firstElementChild;
+    const text = reactive("Original");
+
+    await createHydrator(host)(() => h("p", null, text), {}, {});
+    text("Client update");
+
+    expect(host.textContent).toBe("Client update");
+    if ("hydrate" in library) expect(host.firstElementChild).toBe(original);
+    host.dispatchEvent(new Event("astro:unmount"));
+    text("After unmount");
+    expect(host.childNodes).toHaveLength(0);
+    unset(text);
+  });
+
+  it("activates two-way state and releases listeners on repeated activation", async () => {
+    const createHydrator = await loadHydrator();
+    const library = await import("hydro-js");
+    const { html, reactive, getValue, unset, setGlobalSchedule } = library;
+    setGlobalSchedule(false);
+    const host = createHost();
+    host.setAttribute("ssr", "");
+    host.innerHTML = '<input value="Original">';
+    const original = host.querySelector("input")!;
+    original.value = "Edited";
+    original.focus();
+    original.setSelectionRange(1, 4);
+    const name = reactive("Original");
+    const activate = createHydrator(host);
+    const Component = () => html`<input two-way=${name}>`;
+    try {
+      await activate(Component, {}, {});
+      const first = host.querySelector("input")!;
+      expect(first.value).toBe("Edited");
+      expect([first.selectionStart, first.selectionEnd]).toEqual([1, 4]);
+      if ("hydrate" in library) {
+        expect(first).toBe(original);
+        expect(getValue(name)).toBe("Edited");
+      }
+      first.value = "Typed";
+      first.dispatchEvent(new Event("input"));
+      expect(getValue(name)).toBe("Typed");
+      await activate(Component, {}, {});
+      first.value = "Detached";
+      first.dispatchEvent(new Event("input"));
+      expect(getValue(name)).toBe("Typed");
+      const current = host.querySelector("input")!;
+      current.value = "Current";
+      current.dispatchEvent(new Event("input"));
+      expect(getValue(name)).toBe("Current");
+      host.dispatchEvent(new Event("astro:unmount"));
+      expect(host.childNodes).toHaveLength(0);
+    } finally {
+      host.dispatchEvent(new Event("astro:unmount"));
+      unset(name);
+    }
   });
 
   it("passes default children and named slots into client renders", async () => {

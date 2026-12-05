@@ -1,0 +1,746 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { JSDOM } from "jsdom";
+import { transformWithOxc } from "vite";
+import { expect, it } from "vitest";
+import { compileSSR } from "hydro-js-integrations/compiler";
+import { createServerRenderer } from "hydro-js-integrations/server";
+import { domRenderers } from "./ssr-assertions.mjs";
+
+const source = `
+function Card(h, product) {
+  return h("article", { "data-id": product.id, title: product.name },
+    h("h2", null, product.name),
+    h("a", { href: product.href }, "View product"),
+    ...(product.inStock ? [h("span", { "data-stock": "" }, "In stock")] : []),
+    h("ul", null, ...product.tags.map((tag) => h("li", null, tag))),
+  );
+}
+
+export function Catalog(h, template, view) {
+  return h("main", { "data-page": view.page },
+    h("section", { "aria-label": "Products" }, ...view.products.map((product) =>
+      view.shadow
+        ? h("shop-card", null, template({ shadowrootmode: "open" }, Card(h, product)))
+        : Card(h, product),
+    )),
+    ...(typeof view.detail === "string" ? [h("aside", null, view.detail)] : []),
+  );
+}
+
+export function DOMOnly(h) {
+  return document.createElement("main");
+}
+`;
+
+const options = { entries: ["Catalog"], filename: "catalog.mjs" };
+const loadModule = (code: string) =>
+  import(`data:text/javascript,${encodeURIComponent(code)}`);
+
+function normalized(markup: string) {
+  const fragment = JSDOM.fragment(markup);
+  const container = fragment.ownerDocument.createElement("div");
+  container.append(fragment);
+  for (const element of container.querySelectorAll("*")) {
+    const attributes = Array.from(
+      element.attributes,
+      ({ name, value }) => [name, value] as const,
+    ).sort(([left], [right]) => left.localeCompare(right));
+    for (const { name } of Array.from(element.attributes)) {
+      element.removeAttribute(name);
+    }
+    for (const [name, value] of attributes) element.setAttribute(name, value);
+  }
+  return container.innerHTML;
+}
+
+it("keeps pure constants, template literals, logical expressions, and export aliases", async () => {
+  const { default: Title, Heading } = await loadModule(
+    compileSSR(
+      `
+    import { h } from "hydro-js";
+    const fallback = "Untitled";
+    function Title({ heading, enabled }) {
+      const value = heading ?? fallback;
+      const label = \`Page: \${value}\`;
+      return h("h1", null, enabled !== false && !(!label) ? label : "Hidden");
+    }
+    export { Title as Heading };
+    export default Title;
+  `,
+      { entries: ["default", "Heading"] },
+    ),
+  );
+  expect(Title).toBe(Heading);
+  expect(Title({ heading: "A < B" })).toBe("<h1>Page: A &lt; B</h1>");
+  expect(Title({ heading: null })).toBe("<h1>Page: Untitled</h1>");
+  expect(Title({ enabled: false })).toBe("<h1>Hidden</h1>");
+  expect(() =>
+    compileSSR(
+      'const config = load(); function Title(h) { return h("p", null); }',
+      { entries: ["Title"] },
+    ),
+  ).toThrow(/unsupported data expression/);
+  expect(() =>
+    compileSSR(
+      'const Array = "data"; function Title(h) { return h("p", null, Array); }',
+      { entries: ["Title"] },
+    ),
+  ).toThrow(/shadows a renderer built-in/);
+});
+
+it("streams the shell before awaiting escaped text and preserves suffix order", async () => {
+  const { Page } = await loadModule(
+    compileSSR(
+      `
+    import { h } from "hydro-js";
+    export async function Page({ title, detail, note }) {
+      return h("main", null, h("h1", null, title), h("aside", null, await detail), h("footer", null, await note));
+    }
+  `,
+      { entries: ["Page"] },
+    ),
+  );
+  const detail = Promise.withResolvers<string>();
+  const note = Promise.withResolvers<string>();
+  const stream = Page({
+    title: "A & B",
+    detail: detail.promise,
+    note: note.promise,
+  });
+  expect(await stream.next()).toEqual({
+    value: "<main><h1>A &amp; B</h1><aside>",
+    done: false,
+  });
+  detail.resolve("Delivery <tomorrow>");
+  expect(await stream.next()).toEqual({
+    value: "Delivery &lt;tomorrow&gt;</aside><footer>",
+    done: false,
+  });
+  note.resolve("Terms & details");
+  expect(await stream.next()).toEqual({
+    value: "Terms &amp; details</footer></main>",
+    done: false,
+  });
+  expect(await stream.next()).toEqual({ value: undefined, done: true });
+
+  const failure = Promise.withResolvers<string>();
+  const broken = Page({
+    title: "Error",
+    detail: failure.promise,
+    note: "Unused",
+  });
+  await broken.next();
+  const pending = broken.next();
+  failure.reject(new Error("No detail"));
+  await expect(pending).rejects.toThrow("No detail");
+});
+
+it("lowers the named Hydro factory and nested destructured props without importing Hydro at render time", async () => {
+  const code = compileSSR(
+    `
+    import { h as createElement } from "hydro-js";
+    export function Greeting({ page: pageId, content: { title } }) {
+      return createElement(createElement, null, createElement("h1", { "data-page": pageId }, title));
+    }
+  `,
+    { entries: ["Greeting"] },
+  );
+  const { Greeting } = await loadModule(code);
+  const server = await createServerRenderer({
+    renderer: "compiler",
+    render: Greeting,
+  });
+  expect(
+    await server.render({ page: 'a"&', content: { title: "A < B" } }),
+  ).toBe('<h1 data-page="a&quot;&amp;">A &lt; B</h1>');
+  await server.close();
+  expect(Object.hasOwn(globalThis, "window")).toBe(false);
+  expect(code).not.toContain('from "hydro-js"');
+  expect(() =>
+    compileSSR(
+      `
+    import { h as createElement } from "hydro-js";
+    export function Greeting({ createElement }) { return createElement("h1", null); }
+  `,
+      { entries: ["Greeting"] },
+    ),
+  ).toThrow(/shadows a renderer intrinsic/);
+});
+
+async function expectDOMParity(
+  input: string,
+  entry: string,
+  views: readonly unknown[],
+  output: readonly string[],
+  factory: "argument" | "shadow" | "import" = "argument",
+  renderers = domRenderers.filter((renderer) => renderer !== "linkedom"),
+) {
+  const runner = `
+    import { getLibrary, setRenderer, withServerDOM } from "hydro-js-integrations/server";
+    const { renderer, input, entry, views, factory } = JSON.parse(process.argv[1]);
+    const url = "https://example.test/";
+    setRenderer(renderer);
+    await getLibrary(
+      renderer === "jsdom"
+        ? ["", { url }]
+        : renderer === "happy-dom"
+          ? { url }
+          : undefined,
+    );
+    const moduleSource = factory === "import"
+      ? input.replace('"hydro-js"', JSON.stringify(import.meta.resolve("hydro-js")))
+      : input;
+    const templateModule = await import("data:text/javascript," + encodeURIComponent(moduleSource));
+    const results = [];
+    for (const view of views) {
+      results.push(await withServerDOM({}, ({ document, library: { h }, serialize }) => {
+        function template(props, ...children) {
+          const node = h("template", props);
+          node.content.append(...children);
+          return node;
+        }
+        const container = document.createElement("div");
+        const args = factory === "import" ? [view] : factory === "shadow" ? [h, template, view] : [h, view];
+        container.append(templateModule[entry](...args));
+        return serialize(container);
+      }));
+    }
+    console.log(JSON.stringify(results));
+  `;
+  const expected = output.map(normalized);
+  await Promise.all(
+    renderers.map(async (renderer) => {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          runner,
+          JSON.stringify({ renderer, input, entry, views, factory }),
+        ],
+        { cwd: new URL("../", import.meta.url), timeout: 5_000 },
+      );
+      expect(JSON.parse(stdout).map(normalized), renderer).toEqual(expected);
+    }),
+  );
+}
+
+it("compiles Vite-transpiled TSX with local components, fragments, and mapped children", async () => {
+  const filename = "catalog.tsx";
+  const { code: transpiled } = await transformWithOxc(
+    `
+    import { h } from "hydro-js";
+    type ItemProps = { label: string; index: number };
+    function Item({ label, index }: ItemProps) {
+      return <li data-index={index}>{label}</li>;
+    }
+    export function Example({ heading, labels }: { heading: string; labels: string[] }) {
+      return <><h1>{heading}</h1><ol>{labels.map((label, index) => <Item label={label} index={index} />)}</ol><br /></>;
+    }
+  `,
+    filename,
+    { jsx: { runtime: "classic", pragma: "h", pragmaFrag: "h" } },
+  );
+  const code = compileSSR(transpiled, { entries: ["Example"], filename });
+  const { Example }: { Example: (view: unknown) => string } =
+    await loadModule(code);
+  const views = [
+    { heading: "A < B", labels: ["First & second", "Last"] },
+    {
+      heading: "Empty",
+      labels: [],
+    },
+  ];
+  const output = views.map(Example);
+  expect(output).toEqual([
+    '<h1>A &lt; B</h1><ol><li data-index="0">First &amp; second</li><li data-index="1">Last</li></ol><br>',
+    "<h1>Empty</h1><ol></ol><br>",
+  ]);
+  expect(code).not.toContain('from "hydro-js"');
+  expect(code).not.toContain(".map(");
+  expect(() => Example({ heading: "Invalid", labels: "not an array" })).toThrow(
+    /must be dense arrays/,
+  );
+  expect(() => Example({ heading: "Invalid", labels: Array(2) })).toThrow(
+    /must be dense arrays/,
+  );
+  await expectDOMParity(transpiled, "Example", views, output, "import");
+});
+
+it("emits standalone HTML with the same structure as the Hydro DOM path", async () => {
+  const code = compileSSR(source, options);
+  const compiled = await loadModule(code);
+  expect(Object.keys(compiled)).toEqual(["Catalog"]);
+  expect(Reflect.has(globalThis, "document")).toBe(false);
+
+  const special = 'literal &amp; <extras> "quotes"\u00a0';
+  const products = [
+    {
+      id: "first",
+      name: special,
+      href: '/products/a?src="home"&x=1',
+      inStock: true,
+      tags: [special, "Fast"],
+    },
+    {
+      id: "second",
+      name: "Another",
+      href: "/products/b",
+      inStock: false,
+      tags: [],
+    },
+  ];
+  const views = [
+    { page: special, detail: special, shadow: true, products },
+    { page: "other", shadow: false, products: products.slice(1) },
+  ];
+  const output = views.map((view) => compiled.Catalog(view));
+  expect(output[0]).toContain(
+    "&amp;amp; &lt;extras&gt; &quot;quotes&quot;&nbsp;",
+  );
+  expect(output[1]).not.toContain("first");
+  expect(() => compiled.Catalog({ ...views[0], page: {} })).toThrow(
+    /must be strings/,
+  );
+
+  const fragment = JSDOM.fragment(output[0]);
+  const roots = fragment.querySelectorAll<HTMLTemplateElement>(
+    "shop-card > template",
+  );
+  expect(roots).toHaveLength(2);
+  expect(roots[0].getAttribute("shadowrootmode")).toBe("open");
+  const card = roots[0].content.querySelector("article")!;
+  expect(card.getAttribute("title")).toBe(special);
+  expect(card.querySelector("h2")?.textContent).toBe(special);
+  expect(card.querySelector("a")?.getAttribute("href")).toBe(products[0].href);
+  expect(
+    Array.from(card.querySelectorAll("li"), ({ textContent }) => textContent),
+  ).toEqual(products[0].tags);
+  expect(roots[1].content.querySelector("[data-stock]")).toBeNull();
+
+  await expectDOMParity(source, "Catalog", views, output, "shadow");
+});
+
+it("serializes void elements without closing tags and rejects children", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      'function Example(h) { return h("div", null, h("img", null), h("input", null), h("br", null)); }',
+      { entries: ["Example"] },
+    ),
+  );
+  expect(Example()).toBe("<div><img><input><br></div>");
+  expect(() =>
+    compileSSR('function Example(h) { return h("br", null, "extra"); }', {
+      entries: ["Example"],
+    }),
+  ).toThrow(/unsupported children on void element br/);
+});
+
+it("keeps Hydro's primitive text and distinguishes attributes from reflected properties", async () => {
+  const input = `
+    export function Example(h, props) {
+      return h("form", { id: props.id, title: undefined, class: null, "data-empty": null, "aria-busy": false },
+        h("input", { name: "q", type: "search", placeholder: props.placeholder, disabled: props.disabled, required: "", checked: false }),
+        h("img", { src: props.src, alt: null }),
+        h("p", null, 0, false, null, undefined, -2, true, props.count),
+        h("details", { open: true, hidden: "until-found" }, h("summary", null, "Details")),
+      );
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const view = {
+    id: null,
+    placeholder: 'Search "&<',
+    disabled: true,
+    src: "/thumb.png",
+    count: 3,
+  };
+  const markup = Example(view);
+  expect(markup).toBe(
+    '<form id="null" title="undefined" aria-busy="false">' +
+      '<input name="q" type="search" placeholder="Search &quot;&amp;&lt;" disabled="">' +
+      '<img src="/thumb.png" alt="null"><p>0falsenullundefined-2true3</p>' +
+      '<details open="" hidden="until-found"><summary>Details</summary></details></form>',
+  );
+  const other = { ...view, id: "second", disabled: false, count: -10 };
+  await expectDOMParity(
+    input,
+    "Example",
+    [view, other],
+    [markup, Example(other)],
+  );
+});
+
+it("preserves source locations in compiler errors without parser locations", () => {
+  expect(() =>
+    compileSSR('function Example(h) {\r\n  return h("unknown", null);\r\n}', {
+      entries: ["Example"],
+      filename: "example.ts",
+    }),
+  ).toThrow("example.ts:2:10: unsupported element tag");
+});
+
+it("preserves enumerated attributes and hidden until-found", async () => {
+  const source = `
+    export function Example(h, props) {
+      return h("div", { hidden: "until-found" },
+        h("span", { draggable: true, spellcheck: false }, "Note"),
+        h("a", { href: "#note", ...props }, "Find"));
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(source, { entries: ["Example"] }),
+  );
+  const props = { spellcheck: true, hidden: "until-found", draggable: false };
+  const markup = Example(props);
+  const root = JSDOM.fragment(markup);
+  expect(root.firstElementChild?.getAttribute("hidden")).toBe("until-found");
+  expect(root.querySelector<HTMLSpanElement>("span")?.draggable).toBe(true);
+  expect(root.querySelector("span")?.getAttribute("spellcheck")).toBe("false");
+  expect(root.querySelector("a")?.draggable).toBe(false);
+  expect(root.querySelector("a")?.getAttribute("spellcheck")).toBe("true");
+  expect(root.querySelector("a")?.getAttribute("hidden")).toBe("until-found");
+  expect(
+    Example({ draggable: null, spellcheck: undefined, hidden: true }),
+  ).toContain('<a href="#note" hidden="">Find</a>');
+  await expectDOMParity(source, "Example", [props], [markup]);
+});
+
+it("merges attribute spreads and omits event props from the HTML", async () => {
+  const input = `
+    export function Example(h, props) {
+      return h("button", { class: "default", ...props.attrs, class: props.className,
+        onclick: () => { throw new Error("SSR must not call this"); }, onfocus: props.onFocus,
+      }, "Open");
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const attrs = {
+    class: "from-spread",
+    "aria-pressed": false,
+    "data-icon": '&<"',
+    disabled: true,
+  };
+  const view = { attrs, className: "chosen" };
+  const markup = Example(view);
+  expect(markup).toBe(
+    '<button class="chosen" aria-pressed="false" data-icon="&amp;&lt;&quot;" disabled="">Open</button>',
+  );
+  expect(Example({ ...view, attrs: { ...attrs, onClick: "ignored" } })).toBe(
+    markup,
+  );
+  expect(() =>
+    Example({ attrs: { style: "color:red" }, className: "chosen" }),
+  ).toThrow(/unsupported.*attribute style/i);
+  expect(() =>
+    Example({ attrs: { "data-invalid name": "value" }, className: "chosen" }),
+  ).toThrow(/unsupported.*attribute/i);
+  expect(() => Example({ attrs: { role: null }, className: "chosen" })).toThrow(
+    /not portable/,
+  );
+  await expectDOMParity(input, "Example", [view], [markup]);
+});
+
+it("preserves enumerable spread values and escaping while omitting symbol keys", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `
+      export function Example(h, props) {
+        return h("button", { ...props.attrs }, "Open");
+      }
+    `,
+      { entries: ["Example"] },
+    ),
+  );
+  const attrs = Object.defineProperty({}, "data-label", {
+    enumerable: true,
+    get: () => 'A & < "B"\u00a0',
+  });
+  Object.defineProperty(attrs, Symbol("ignored"), {
+    value: "ignored",
+    enumerable: true,
+  });
+  expect(Example({ attrs })).toBe(
+    '<button data-label="A &amp; &lt; &quot;B&quot;&nbsp;">Open</button>',
+  );
+});
+
+it("escapes from the first special character in text and attributes", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `
+      export function Example(h, props) {
+        return h("p", { title: props.value }, props.value);
+      }
+    `,
+      { entries: ["Example"] },
+    ),
+  );
+  const values = [
+    "plain text",
+    '&<>"\u00a0',
+    `${"clean ".repeat(24)}&<>"\u00a0`,
+  ];
+  expect(values.map((value) => Example({ value }))).toEqual([
+    '<p title="plain text">plain text</p>',
+    '<p title="&amp;&lt;&gt;&quot;&nbsp;">&amp;&lt;&gt;"&nbsp;</p>',
+    `<p title="${"clean ".repeat(24)}&amp;&lt;&gt;&quot;&nbsp;">${"clean ".repeat(24)}&amp;&lt;&gt;"&nbsp;</p>`,
+  ]);
+});
+
+it("emits fragments and multiple shadow children with boolean flags", async () => {
+  const input = `
+    export function Example(h, template, props) {
+      return h(h, null,
+        h("shop-card", null, template({ shadowrootmode: "open", shadowrootdelegatesfocus: props.focus,
+          shadowrootclonable: true, shadowrootserializable: false },
+          h({ children: [h("h2", null, props.title), h("p", null, "Details")] }),
+          ...props.labels.map((label) => h("span", null, label)),
+        )),
+        h("hr", null),
+      );
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const view = { title: "A & B", focus: true, labels: ["First", "Second"] };
+  const markup = Example(view);
+  expect(markup).toBe(
+    '<shop-card><template shadowrootmode="open" shadowrootdelegatesfocus="" shadowrootclonable="">' +
+      "<h2>A &amp; B</h2><p>Details</p><span>First</span><span>Second</span></template></shop-card><hr>",
+  );
+  const other = { ...view, focus: false, labels: [] };
+  await expectDOMParity(
+    input,
+    "Example",
+    [view, other],
+    [markup, Example(other)],
+    "shadow",
+  );
+});
+
+it("rejects values whose DOM property behavior differs by backend", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `
+    function Example(h, props) {
+      return h(h, null, h("input", { type: props.type }), h("video", { ...props.videoAttrs }));
+    }
+  `,
+      { entries: ["Example"] },
+    ),
+  );
+  expect(
+    Example({ type: "checkbox", videoAttrs: { poster: "/poster.png" } }),
+  ).toBe('<input type="checkbox"><video poster="/poster.png"></video>');
+  expect(() => Example({ type: "CHECKBOX" })).toThrow(/lowercase string/);
+  expect(() => Example({ type: false })).toThrow(/lowercase string/);
+  expect(() => Example({ type: "text", videoAttrs: { poster: null } })).toThrow(
+    /not portable/,
+  );
+  expect(() =>
+    compileSSR(
+      'function Example(h) { return h("input", { type: "CHECKBOX" }); }',
+      { entries: ["Example"] },
+    ),
+  ).toThrow(/expected a lowercase string/);
+});
+
+it("emits slot assignments and named slots like the Hydro DOM path", async () => {
+  const input = `
+    export function Example(h, props) {
+      return h("bau-panel", null,
+        h("slot", { name: props.name }, h("p", { slot: props.slot }, "Note")),
+      );
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const view = { name: "body", slot: 'body&"' };
+  const markup = Example(view);
+  expect(markup).toBe(
+    '<bau-panel><slot name="body"><p slot="body&amp;&quot;">Note</p></slot></bau-panel>',
+  );
+  expect(() => Example({ ...view, name: null })).toThrow(/not portable/);
+  expect(() => Example({ ...view, slot: undefined })).toThrow(/not portable/);
+  await expectDOMParity(
+    input,
+    "Example",
+    [view],
+    [markup],
+    "argument",
+    domRenderers,
+  );
+});
+
+it("renders children passed to local components like Hydro h()", async () => {
+  const input = `
+    import { h } from "hydro-js";
+    function Wrapper({ children }) {
+      return h("section", null, h("strong", null, children.length), ...children);
+    }
+    export function Example({ label, notes }) {
+      return h(Wrapper, { title: "ignored" }, h("em", null, label), ...[" & after", 0],
+        notes.map((note) => h("i", null, note)));
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const views = [
+    { label: "A < B", notes: ["First", "<last>"] },
+    { label: "Second", notes: [] },
+  ];
+  const output = views.map(Example);
+  expect(output).toEqual([
+    "<section><strong>4</strong><em>A &lt; B</em> &amp; after0<i>First</i><i>&lt;last&gt;</i></section>",
+    "<section><strong>4</strong><em>Second</em> &amp; after0</section>",
+  ]);
+  await expectDOMParity(
+    input,
+    "Example",
+    views,
+    output,
+    "import",
+    domRenderers,
+  );
+});
+
+it("supports conditional object spreads in attributes like Hydro h()", async () => {
+  const input = `
+    import { h } from "hydro-js";
+    export function Example({ enabled, label }) {
+      return h("button", {
+        ...{ ...(enabled ? { "aria-pressed": true, "data-label": label } : {}) },
+        disabled: !enabled,
+      }, "Toggle");
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const views = [
+    { enabled: true, label: "A & B" },
+    { enabled: false, label: "unused" },
+  ];
+  const output = views.map(Example);
+  expect(output).toEqual([
+    '<button aria-pressed="true" data-label="A &amp; B">Toggle</button>',
+    '<button disabled="">Toggle</button>',
+  ]);
+  await expectDOMParity(
+    input,
+    "Example",
+    views,
+    output,
+    "import",
+    domRenderers,
+  );
+});
+
+it("accepts property reads as spread and fragment child lists", async () => {
+  const input = `
+    import { h } from "hydro-js";
+    export function Example({ page }) {
+      return h("p", { title: page.title }, ...page.tags, h({ children: page.notes }));
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const views = [
+    { page: { title: "Tags", tags: ["a & b", 0], notes: ["<note>"] } },
+    { page: { title: "Empty", tags: [], notes: [] } },
+  ];
+  const output = views.map(Example);
+  expect(output).toEqual([
+    '<p title="Tags">a &amp; b0&lt;note&gt;</p>',
+    '<p title="Empty"></p>',
+  ]);
+  await expectDOMParity(
+    input,
+    "Example",
+    views,
+    output,
+    "import",
+    domRenderers,
+  );
+});
+
+it("flattens nested array literals in child lists", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `
+        import { h } from "hydro-js";
+        export function Example({ items }) {
+          return h("ul", null, 0, [h("li", null, "first"), items.map((item) => h("li", null, item)), [1, [2]]]);
+        }
+      `,
+      { entries: ["Example"] },
+    ),
+  );
+  expect(Example({ items: ["a", "b"] })).toBe(
+    "<ul>0<li>first</li><li>a</li><li>b</li>12</ul>",
+  );
+});
+
+it.each([
+  [source.replace('h("h2"', 'h("script"'), /unsupported element tag/],
+  [
+    source.replace("title: product.name", "onclick: product.effects()"),
+    /unsupported data expression/,
+  ],
+  [
+    source.replace('shadowrootmode: "open"', 'shadowrootmode: "closed"'),
+    /unsupported attribute shadowrootmode/,
+  ],
+  [source.replace('h("shop-card"', 'h("div"'), /unsupported shadow template/],
+  [
+    source.replace(
+      '{ shadowrootmode: "open" }',
+      "{ shadowrootclonable: true }",
+    ),
+    /expected shadowrootmode/,
+  ],
+  [
+    source.replace(
+      "function Card(h, product) {",
+      "function Card(h, product) { product.effects();",
+    ),
+    /unsupported component Card/,
+  ],
+  [
+    source.replace('h("h2", null, product.name)', "Card(h, product)"),
+    /unsupported recursive component/,
+  ],
+  [`${source}\nCard = DOMOnly;`, /unsupported module statement/],
+  [
+    'import { h } from "hydro-js"; import "./setup.js"; export function Catalog() { return h("main", null); }',
+    /unsupported import/,
+  ],
+  [
+    'import { h } from "hydro-js"; export function Catalog({ Card }) { return h(Card, null); }',
+    /unsupported dynamic JSX component/,
+  ],
+])("rejects unsupported source", (input, message) => {
+  expect(() => compileSSR(input, options)).toThrow(message);
+});
+
+it("requires explicit entries and includes the source location in diagnostics", () => {
+  expect(() => compileSSR(source, { entries: [] })).toThrow(
+    /requires unique entry names/,
+  );
+  expect(() => compileSSR(source, { entries: ["Catalog", "Catalog"] })).toThrow(
+    /requires unique entry names/,
+  );
+  expect(() =>
+    compileSSR(source, { ...options, entries: ["DOMOnly"] }),
+  ).toThrow(/catalog\.mjs:\d+:\d+: unsupported child call/);
+});

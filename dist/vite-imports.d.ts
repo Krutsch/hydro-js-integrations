@@ -1,3 +1,4 @@
+import type { DOMFallbackIntrinsics } from "./server.js";
 export type ImportBinding = {
     imported: string;
     local: string;
@@ -20,4 +21,5 @@ export type ModuleImports = {
     named: NamedImport[];
     unsupported: UnsupportedImport[];
 };
-export declare function parseModuleImports(code: string): Promise<ModuleImports>;
+export declare function parseDOMFallbackExports(code: string): Promise<Map<string, DOMFallbackIntrinsics | undefined>>;
+export declare function parseModuleImports(code: string, source?: string): Promise<ModuleImports>;

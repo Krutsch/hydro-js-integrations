@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { compileSSR } from "../src/compiler.js";
 
 function clearDomGlobals() {
   delete (globalThis as { window?: unknown }).window;
@@ -16,6 +17,40 @@ afterEach(() => {
 });
 
 describe("Astro server renderer", () => {
+  it("recognizes compiled streams without touching the DOM and keeps hydration explicit", async () => {
+    const renderer = await loadRenderer();
+    const source = compileSSR(
+      `
+      export async function Heading(h, { title }) {
+        return h("h1", null, await title);
+      }
+    `,
+      { entries: ["Heading"] },
+    );
+    const { Heading } = await import(
+      `data:text/javascript,${encodeURIComponent(source)}`
+    );
+    expect(await renderer.check(Heading)).toBe(true);
+    expect(
+      await renderer.renderToStaticMarkup(
+        Heading,
+        {
+          title: Promise.resolve("Shell & detail"),
+        },
+        {},
+      ),
+    ).toEqual({ html: "<h1>Shell &amp; detail</h1>" });
+    expect(Reflect.has(globalThis, "document")).toBe(false);
+    await expect(
+      renderer.renderToStaticMarkup(Heading, {}, { default: "slot" }),
+    ).rejects.toThrow(/static-only/);
+    await expect(
+      renderer.renderToStaticMarkup(Heading, {}, {}, {
+        hydrate: "load",
+      } as never),
+    ).rejects.toThrow(/static-only/);
+  });
+
   it("detects string tags and hydro-like component functions", async () => {
     const renderer = await loadRenderer();
 

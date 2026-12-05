@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRenderer } from "./renderer.js";
-let renderer = "happy-dom";
+import { collectCompiledOutput } from "./compiled-output.js";
+let renderer = "jsdom";
 let activeRenderer;
 let serverDOMQueue = Promise.resolve();
 let serverWindow;
@@ -11,7 +12,27 @@ let libraryPromise;
 const serverDOMSession = new AsyncLocalStorage();
 async function getLibrary(options) {
     await setRendererInternal(renderer, options);
-    return (libraryPromise ??= import("hydro-js"));
+    return (libraryPromise ??= import("hydro-js").then((library) => {
+        const h = (tag, props, ...children) => {
+            const node = library.h(tag, props, ...children);
+            if (typeof tag !== "string" || !props)
+                return node;
+            const element = node;
+            for (const name of ["draggable", "spellcheck"]) {
+                const value = props[name];
+                if (typeof value === "boolean" ||
+                    typeof value === "string" ||
+                    typeof value === "number") {
+                    element.setAttribute(name, String(value));
+                }
+            }
+            if (props.hidden === "until-found") {
+                element.setAttribute("hidden", "until-found");
+            }
+            return node;
+        };
+        return Object.freeze({ ...library, h });
+    }));
 }
 async function setRendererInternal(engine = renderer, options) {
     if (initialization) {
@@ -61,6 +82,9 @@ function withServerDOM(options, callback) {
         const previousWindow = globalThis.window;
         const previousDocument = globalThis.document;
         const engine = options.renderer ?? renderer;
+        if (options.requireSerializableShadowRoots && engine !== "happy-dom") {
+            throw new Error(`The ${engine} renderer cannot serialize native shadow roots`);
+        }
         try {
             await setRendererInternal(engine, options.rendererOptions);
             const library = await getLibrary();
@@ -101,6 +125,60 @@ function withServerDOM(options, callback) {
     serverDOMQueue = result.then(() => undefined, () => undefined);
     return result;
 }
+export function renderDOMComponent(load, entry, props, engine, intrinsics) {
+    return withServerDOM(engine ? { renderer: engine } : {}, async ({ window, document, library, serialize }) => {
+        const Component = (await load())[entry];
+        if (typeof Component !== "function") {
+            throw new TypeError(`Hydro DOM fallback has no component ${entry}`);
+        }
+        const args = [props];
+        if (intrinsics === "h")
+            args.unshift(library.h);
+        if (intrinsics === "h+template") {
+            const template = (attributes, ...children) => {
+                const element = library.h("template", attributes);
+                element.content.append(...children);
+                return element;
+            };
+            args.unshift(library.h, template);
+        }
+        const node = await Component(...args);
+        if (!(node instanceof window.Node)) {
+            throw new TypeError(`Hydro DOM fallback ${entry} must return a node`);
+        }
+        const wrapper = document.createElement("div");
+        wrapper.append(node);
+        const unmount = library.render(wrapper, "", false);
+        try {
+            return serialize(wrapper);
+        }
+        finally {
+            unmount();
+        }
+    });
+}
+export async function createServerRenderer(options) {
+    if (options.renderer === "chromium") {
+        const { createChromiumRenderer } = await import("./chromium.js");
+        return createChromiumRenderer(options.rendererOptions);
+    }
+    if (options.renderer === "compiler") {
+        const { render } = options;
+        return {
+            render: async (input) => collectCompiledOutput(await render(input)),
+            close: async () => { },
+        };
+    }
+    const { renderer: engine, render } = options;
+    await withServerDOM(options, () => undefined);
+    return {
+        render: (input) => withServerDOM({ renderer: engine }, async (context) => {
+            await render(input, context);
+            return context.serializeRoot();
+        }),
+        close: async () => { },
+    };
+}
 async function resetServerDOM(library) {
     if (!serverWindow)
         return;
@@ -123,25 +201,28 @@ async function resetServerDOM(library) {
     for (const attribute of root.getAttributeNames()) {
         root.removeAttribute(attribute);
     }
-    for (const storageName of ["localStorage", "sessionStorage"]) {
-        try {
-            serverWindow[storageName].clear();
-        }
-        catch {
-            // Some DOM implementations reject storage access for opaque origins.
+    if (activeRenderer !== "linkedom") {
+        for (const storageName of ["localStorage", "sessionStorage"]) {
+            try {
+                serverWindow[storageName].clear();
+            }
+            catch {
+                // Some DOM implementations reject storage access for opaque origins.
+            }
         }
     }
     await serverSession.clearCookies();
 }
 function serializeRootInWindow(serverWindow) {
-    return (serverWindow.document.documentElement.getHTML?.({
-        serializableShadowRoots: true,
-    }) ?? serializeChildren(serverWindow.document.documentElement, serverWindow));
+    return serializeInWindow(serverWindow.document.documentElement, serverWindow);
 }
 function serializeInWindow(elem, serverWindow) {
     return (elem.getHTML?.({
         serializableShadowRoots: true,
-    }) ?? serializeChildren(elem, serverWindow));
+    }) ??
+        (typeof serverWindow.XMLSerializer === "function"
+            ? serializeChildren(elem, serverWindow)
+            : elem.innerHTML));
 }
 function serializeChildren(node, serverWindow) {
     return Array.from(node.childNodes, (child) => serializeNode(child, serverWindow)).join("");
@@ -167,4 +248,4 @@ function setRenderer(newRenderer) {
 function getRenderer() {
     return renderer;
 }
-export { renderRootToString, renderToString, setRenderer, getRenderer, getLibrary, withServerDOM, };
+export { getLibrary, getRenderer, renderRootToString, renderToString, setRenderer, withServerDOM, };

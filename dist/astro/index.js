@@ -1,5 +1,5 @@
 import hydroJSVite from "../vite.js";
-export default function hydroJS({ renderer, } = {}) {
+export default function hydroJS(options = {}) {
     return {
         name: "astro-hydro-js",
         hooks: {
@@ -11,7 +11,7 @@ export default function hydroJS({ renderer, } = {}) {
                 });
                 updateConfig({
                     vite: {
-                        plugins: [hydroJSVite({ renderer })],
+                        plugins: [hydroJSVite(options)],
                     },
                 });
             },

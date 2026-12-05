@@ -1,10 +1,42 @@
 ---
 import Page from "../Page.jsx";
+import { Page as CompiledPage } from "../../../compiled-panel.mjs?hydro-ssr=Page";
+import { closeChromiumRenderer, renderPanel } from "../../../render.js";
+import { StaticHeading } from "../StaticHeading.tsx?hydro-ssr=StaticHeading";
+import { DOMCaption } from "../StaticHeading.tsx?hydro-ssr=DOMCaption&fallback=dom";
+
+const renderer = process.env.HYDRO_TEST_RENDERER;
+const content = "Astro & Hydro";
+let chromiumPanel = "";
+if (renderer === "chromium") {
+  try {
+    chromiumPanel = await renderPanel(
+      content,
+      renderer,
+      process.env.HYDRO_CHROMIUM_ENTRY,
+    );
+  } finally {
+    await closeChromiumRenderer(process.env.HYDRO_CHROMIUM_ENTRY);
+  }
+}
 ---
 
 <!doctype html>
 <html lang="en">
   <body>
-    <Page client:idle content={"Astro & Hydro"} />
+    <StaticHeading title="Static & compiled" />
+    <DOMCaption />
+    {
+      renderer === "compiler" ? (
+        <CompiledPage content={content} />
+      ) : renderer === "chromium" ? (
+        <main>
+          <h1>Bausteine SSR</h1>
+          <Fragment set:html={chromiumPanel} />
+        </main>
+      ) : (
+        <Page client:idle content={content} />
+      )
+    }
   </body>
 </html>

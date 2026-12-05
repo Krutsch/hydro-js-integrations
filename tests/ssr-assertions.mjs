@@ -3,6 +3,19 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { JSDOM } from "jsdom";
 
+export const domRenderers = ["happy-dom", "jsdom", "linkedom"];
+export const renderers = [...domRenderers, "compiler", "chromium"];
+
+const userAgents = {
+  "happy-dom": /\bHappyDOM\//,
+  jsdom: /\bjsdom\//,
+  // LinkeDOM hard-codes this Chrome 88 user agent.
+  linkedom:
+    /^Mozilla\/5\.0 \(X11; Linux x86_64\) AppleWebKit\/537\.36 \(KHTML, like Gecko\) Chrome\/88\.0\.4324\.150 Safari\/537\.36$/,
+  compiler: /^hydro-js-integrations\/compiler$/,
+  chromium: /\bHeadlessChrome\/.+ HydroSSR\/Node\.js$/,
+};
+
 export function assertPage(markup, content, renderer) {
   assert.match(markup, /^<!doctype html>/i);
   const document = JSDOM.fragment(markup);
@@ -12,9 +25,13 @@ export function assertPage(markup, content, renderer) {
   const userAgent = document
     .querySelector("bau-ssr-panel")
     ?.getAttribute("data-user-agent");
+  assert.ok(
+    Object.hasOwn(userAgents, renderer),
+    `Unknown renderer ${renderer}`,
+  );
   assert.match(
     userAgent ?? "",
-    renderer === "jsdom" ? /\bjsdom\// : /\bHappyDOM\//,
+    userAgents[renderer],
     `Expected the HTML to be rendered by ${renderer}`,
   );
 
@@ -25,7 +42,13 @@ export function assertPage(markup, content, renderer) {
     "Review notes",
   );
   assert.equal(disclosure.hasAttribute("open"), false);
-  assert.ok(disclosure.querySelector('label[hidden] > input[type="search"]'));
+  const filter = disclosure.querySelector(
+    'label[hidden] > input[type="search"]',
+  );
+  assert.ok(filter);
+  assert.equal(filter.getAttribute("autocorrect"), "off");
+  assert.equal(filter.getAttribute("autocapitalize"), "none");
+  assert.equal(filter.getAttribute("spellcheck"), "false");
   assert.equal(
     disclosure.querySelector('[role="status"]')?.textContent,
     "Showing 2 of 2",
@@ -55,7 +78,7 @@ export async function assertRequests(request, renderer) {
   await missing.body?.cancel();
 }
 
-export async function assertViteResponses(renderPage, renderer) {
+export async function assertViteResponses(renderPage, renderer, chromiumEntry) {
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
     if (url.pathname !== "/") {
@@ -64,7 +87,11 @@ export async function assertViteResponses(renderPage, renderer) {
     }
 
     try {
-      const markup = await renderPage(url.searchParams.get("content") ?? "");
+      const markup = await renderPage(
+        url.searchParams.get("content") ?? "",
+        renderer,
+        chromiumEntry,
+      );
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       response.end(markup);
     } catch (error) {

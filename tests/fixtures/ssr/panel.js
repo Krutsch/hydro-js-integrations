@@ -7,9 +7,15 @@ export function registerPanel() {
   createWebComponent("bau-ssr-panel", ({ root, onProjected }) => {
     const status = reactive("");
     const filtered = new Set();
-    const control = html`<label hidden
-      >Filter notes <input type="search"
-    /></label>`;
+    const control = html`<label hidden>
+      <span>Filter notes</span>
+      <input
+        type="search"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+      />
+    </label>`;
     const input = control.querySelector("input");
 
     function clearFilter() {

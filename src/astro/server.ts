@@ -3,9 +3,11 @@ import type {
   NamedSSRLoadedRendererValue,
 } from "astro";
 import { withServerDOM } from "../server.js";
+import { collectCompiledOutput, isCompiledSSR } from "../compiled-output.js";
 import { adaptComponent } from "./adapt.js";
 
 async function check(Component: any) {
+  if (isCompiledSSR(Component)) return true;
   if (typeof Component === "string") return true;
   if (typeof Component !== "function") return false;
 
@@ -20,6 +22,14 @@ async function renderToStaticMarkup(
   { default: children, ...slotted }: Record<string, any>,
   metadata?: AstroComponentMetadata,
 ) {
+  if (isCompiledSSR(Component)) {
+    if (metadata?.hydrate || children || Object.keys(slotted).length) {
+      throw new Error(
+        "Compiled Hydro SSR is static-only in Astro; use the normal component import for client directives or slots",
+      );
+    }
+    return { html: await collectCompiledOutput(await Component(props)) };
+  }
   return withServerDOM({}, ({ document, library, serialize }) => {
     const { html, render } = library;
     const needsHydrate = metadata?.astroStaticSlot ? !!metadata.hydrate : true;

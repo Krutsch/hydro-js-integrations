@@ -3,15 +3,30 @@ import { execFile } from "node:child_process";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { compileSSR } from "hydro-js-integrations/compiler";
 import hydroJS from "hydro-js-integrations/vite";
 import { chromium } from "playwright";
 import { build } from "vite";
-import { assertPage } from "./ssr-assertions.mjs";
+import { serveChromiumEntry } from "./fixtures/ssr/chromium-server.mjs";
+import { assertPage, renderers } from "./ssr-assertions.mjs";
 
 const fixtures = new URL("./fixtures/ssr/", import.meta.url);
 let browser;
+let chromiumEntry;
 let entry;
 const scripts = new Map();
+const shellModule = compileSSR(
+  `
+  export function Heading(h, title) {
+    return h("h1", { "data-compiled-shell": "" }, title);
+  }
+`,
+  { entries: ["Heading"] },
+);
+const { Heading } = await import(
+  `data:text/javascript,${encodeURIComponent(shellModule)}`
+);
+const shell = Heading("Server shell & notes");
 
 before(async () => {
   const result = await build({
@@ -34,11 +49,18 @@ before(async () => {
   }
   assert.ok(entry, "Missing browser entry chunk");
   browser = await chromium.launch();
+  chromiumEntry = await serveChromiumEntry();
 });
 
-after(() => browser?.close());
+after(async () => {
+  try {
+    await browser?.close();
+  } finally {
+    await chromiumEntry?.close();
+  }
+});
 
-for (const renderer of ["happy-dom", "jsdom"]) {
+for (const renderer of renderers) {
   test(
     `Bausteine preserves ${renderer} disclosure state and cleans up on disconnect`,
     {
@@ -51,6 +73,7 @@ for (const renderer of ["happy-dom", "jsdom"]) {
         runner,
         renderer,
         content,
+        chromiumEntry.entry,
       ]);
       assertPage(stdout, content, renderer);
 
@@ -68,7 +91,7 @@ for (const renderer of ["happy-dom", "jsdom"]) {
               contentType: "text/html; charset=utf-8",
               body: stdout.replace(
                 "</body>",
-                `<script type="module" src="${entry}"></script></body>`,
+                `${shell}<script type="module" src="${entry}"></script></body>`,
               ),
             });
           }
@@ -81,6 +104,9 @@ for (const renderer of ["happy-dom", "jsdom"]) {
         });
 
         await page.goto("http://panel.test/", { waitUntil: "commit" });
+        const heading = page.locator("[data-compiled-shell]");
+        const staticNode = await heading.elementHandle();
+        assert.equal(await heading.textContent(), "Server shell & notes");
         const panel = page.locator("bau-ssr-panel");
         const disclosure = panel.locator("details");
         const search = panel.getByRole("searchbox", { name: "Filter notes" });
@@ -137,6 +163,12 @@ for (const renderer of ["happy-dom", "jsdom"]) {
         await search.fill("release");
         await waitForStatus("Showing 1 of 3");
         assert.deepEqual(await notes.allTextContents(), [content]);
+        assert.ok(
+          await heading.evaluate(
+            (node, original) => node === original,
+            staticNode,
+          ),
+        );
         assert.deepEqual(errors, []);
       } finally {
         client.resolve();

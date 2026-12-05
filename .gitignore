@@ -1,3 +1,4 @@
 node_modules
 /deno.lock
 /tests/fixtures/**/.*-test-*/
+/tests/fixtures/ssr/generated/

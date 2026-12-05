@@ -1,10 +1,9 @@
-import type { Renderer } from "../server.js";
 import hydroJSVite from "../vite.js";
 import type { AstroIntegration } from "astro";
 
-export default function hydroJS({
-  renderer,
-}: { renderer?: Renderer } = {}): AstroIntegration {
+export default function hydroJS(
+  options: Parameters<typeof hydroJSVite>[0] = {},
+): AstroIntegration {
   return {
     name: "astro-hydro-js",
     hooks: {
@@ -16,7 +15,7 @@ export default function hydroJS({
         });
         updateConfig({
           vite: {
-            plugins: [hydroJSVite({ renderer })],
+            plugins: [hydroJSVite(options)],
           },
         });
       },

@@ -1,11 +1,82 @@
 import { init, parse } from "es-module-lexer";
-export async function parseModuleImports(code) {
+function callableParams(node) {
+    if (node?.type === "FunctionDeclaration" ||
+        node?.type === "FunctionExpression" ||
+        node?.type === "ArrowFunctionExpression") {
+        return node.params;
+    }
+}
+export async function parseDOMFallbackExports(code) {
+    const { parse: parseJS } = await import("acorn");
+    const { body } = parseJS(code, {
+        ecmaVersion: "latest",
+        sourceType: "module",
+    });
+    const localParams = new Map();
+    let defaultExport;
+    const importsFactory = body.some((statement) => statement.type === "ImportDeclaration" &&
+        statement.source.value === "hydro-js" &&
+        statement.specifiers.some((specifier) => specifier.type === "ImportSpecifier" &&
+            specifier.imported.type === "Identifier" &&
+            specifier.imported.name === "h"));
+    for (const statement of body) {
+        if (statement.type === "ExportDefaultDeclaration") {
+            defaultExport = statement.declaration;
+        }
+        const declaration = statement.type === "ExportNamedDeclaration" ||
+            statement.type === "ExportDefaultDeclaration"
+            ? statement.declaration
+            : statement;
+        if (declaration?.type === "FunctionDeclaration" && declaration.id) {
+            localParams.set(declaration.id.name, declaration.params);
+        }
+        else if (declaration?.type === "VariableDeclaration") {
+            for (const { id, init } of declaration.declarations) {
+                const params = callableParams(init);
+                if (id.type === "Identifier" && params)
+                    localParams.set(id.name, params);
+            }
+        }
+    }
+    await init;
+    const [, exports] = parse(code);
+    const result = new Map();
+    for (const entry of exports) {
+        if (!("name" in entry) ||
+            typeof entry.name !== "string" ||
+            entry.typeOnly) {
+            continue;
+        }
+        let intrinsics;
+        if (!importsFactory && entry.type === "direct") {
+            const params = entry.localName
+                ? localParams.get(entry.localName)
+                : entry.name !== "default"
+                    ? undefined
+                    : defaultExport?.type === "Identifier"
+                        ? localParams.get(defaultExport.name)
+                        : callableParams(defaultExport);
+            const [factory, template] = params ?? [];
+            if (factory?.type === "Identifier" && factory.name === "h") {
+                intrinsics =
+                    template?.type === "Identifier" && template.name === "template"
+                        ? "h+template"
+                        : "h";
+            }
+        }
+        result.set(entry.name, intrinsics);
+    }
+    return result;
+}
+export async function parseModuleImports(code, source) {
     await init;
     const [imports] = parse(code);
     const named = [];
     const unsupported = [];
     for (const specifier of imports) {
         if (specifier.type !== "static" || !specifier.specifier)
+            continue;
+        if (source !== undefined && specifier.specifier !== source)
             continue;
         const statement = code.slice(specifier.importStart, specifier.importEnd);
         const parsed = parseNamedImport(statement, specifier);

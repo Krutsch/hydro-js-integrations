@@ -17,7 +17,7 @@
     },
     "tasks": {
         "build:client": "deno bundle --frozen-lockfile --platform browser --minify --output dist/panel.js shared/client.js",
-        "dev:hono": "deno task build:client && deno run --frozen --allow-env --allow-read --allow-net=127.0.0.1:8000 apps/deno/server.ts",
-        "dev:fresh": "deno task build:client && deno run --frozen --allow-env --allow-read --allow-net=127.0.0.1:8001 apps/fresh/server.ts"
+        "dev:hono": "deno task build:client && deno run --frozen --allow-env=DENO_DEPLOYMENT_ID,GITHUB_SHA,CI_COMMIT_SHA --allow-read --allow-net=127.0.0.1:8000 apps/deno/server.ts",
+        "dev:fresh": "deno task build:client && deno run --frozen --allow-env=DENO_DEPLOYMENT_ID,GITHUB_SHA,CI_COMMIT_SHA --allow-read --allow-net=127.0.0.1:8001 apps/fresh/server.ts"
     }
 }

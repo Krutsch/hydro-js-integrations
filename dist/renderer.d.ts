@@ -1,7 +1,4 @@
-import type { Window } from "happy-dom";
-import type { JSDOM } from "jsdom";
-export type Renderer = "happy-dom" | "jsdom";
-export type RendererOptions = ConstructorParameters<typeof Window>[0] | ConstructorParameters<typeof JSDOM>;
+import type { Renderer, RendererOptions } from "./server.js";
 export type RendererWindow = typeof globalThis.window;
 export type RendererSession = {
     window: RendererWindow;
