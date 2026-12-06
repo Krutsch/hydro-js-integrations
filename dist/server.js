@@ -217,6 +217,9 @@ function serializeRootInWindow(serverWindow) {
     return serializeInWindow(serverWindow.document.documentElement, serverWindow);
 }
 function serializeInWindow(elem, serverWindow) {
+    if (serverSession?.serialize && serverSession.window === serverWindow) {
+        return serverSession.serialize(elem);
+    }
     return (elem.getHTML?.({
         serializableShadowRoots: true,
     }) ??

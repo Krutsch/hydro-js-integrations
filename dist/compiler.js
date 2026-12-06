@@ -46,10 +46,12 @@ const commonAttrs = Object.fromEntries([
 ]);
 const elementAttrs = Object.fromEntries([
     ...Object.entries(reflectedAttrs).flatMap(([tag, names]) => names.map((name) => [`${tag}.${name}`, "property"])),
+    ["button.type", "button-type"],
     ["input.type", "input-type"],
     ["slot.name", "non-nullish"],
     ["video.poster", "non-nullish"],
 ]);
+const buttonTypes = ["button", "submit", "reset"];
 const dataAriaAttr = /^(?:data|aria)-[a-z][a-z0-9-]*$/;
 const eventAttr = /^on[a-z]/i;
 const shadowFlags = new Set([
@@ -86,6 +88,32 @@ const entities = {
     '"': "&quot;",
     "\u00a0": "&nbsp;",
 };
+// A global-regex test() loop lets the regex engine skip clean runs; it measured faster than a charCodeAt scan.
+function escapeHelper(name, pattern) {
+    return `const ${name}Pattern = ${pattern};
+function ${name}(value) {
+  if (typeof value !== "string") return $string(value);
+  const pattern = ${name}Pattern;
+  pattern.lastIndex = 0;
+  if (!pattern.test(value)) return value;
+  let escaped = "";
+  let last = 0;
+  do {
+    const index = pattern.lastIndex - 1;
+    let entity;
+    switch (value.charCodeAt(index)) {
+      case 38: entity = "&amp;"; break;
+      case 60: entity = "&lt;"; break;
+      case 62: entity = "&gt;"; break;
+      case 160: entity = "&nbsp;"; break;
+      default: entity = "&quot;";
+    }
+    escaped += value.slice(last, index) + entity;
+    last = index + 1;
+  } while (pattern.test(value));
+  return escaped + value.slice(last);
+}`;
+}
 // Runtime helpers are emitted on demand: a module only gets those its generated code references.
 const helpers = {
     $isArray: { code: "const $isArray = Array.isArray;" },
@@ -121,31 +149,16 @@ const helpers = {
 }`,
         needs: ["$isArray", "$html", "$escape"],
     },
-    $escape: {
-        code: `const $textTest = ${/[&<>\u00a0]/};
-const $attrTest = ${/[&<>"\u00a0]/};
-function $escape(value, attribute = false) {
-  if (typeof value !== "string") return $string(value);
-  const first = value.search(attribute ? $attrTest : $textTest);
-  if (first < 0) return value;
-  let last = first;
-  let escaped = value.slice(0, first);
-  for (let index = first; index < value.length; index++) {
-    let entity;
-    switch (value.charCodeAt(index)) {
-      case 38: entity = "&amp;"; break;
-      case 60: entity = "&lt;"; break;
-      case 62: entity = "&gt;"; break;
-      case 160: entity = "&nbsp;"; break;
-      case 34: if (!attribute) continue; entity = "&quot;"; break;
-      default: continue;
-    }
-    escaped += value.slice(last, index) + entity;
-    last = index + 1;
-  }
-  return escaped + value.slice(last);
-}`,
+    $escape: { code: escapeHelper("$escape", textPattern), needs: ["$string"] },
+    $escapeAttribute: {
+        code: escapeHelper("$escapeAttribute", attrPattern),
         needs: ["$string"],
+    },
+    $optionalAttribute: {
+        code: `function $optionalAttribute(prefix, value) {
+  return value == null ? "" : prefix + $escapeAttribute(value) + '"';
+}`,
+        needs: ["$escapeAttribute"],
     },
     $attribute: {
         code: `function $attribute(name, value, kind) {
@@ -158,12 +171,15 @@ function $escape(value, attribute = false) {
     if (kind === "attribute") return "";
     if (kind === "non-nullish") throw new TypeError("Nullish " + name + " is not portable across Hydro DOM backends");
   }
+  if (kind === "button-type" && !${JSON.stringify(buttonTypes)}.includes(value)) {
+    throw new TypeError("Compiled Hydro SSR button.type must be button, submit, or reset");
+  }
   if (kind === "input-type" && (typeof value !== "string" || value !== value.toLowerCase())) {
     throw new TypeError("Compiled Hydro SSR input.type must be a lowercase string");
   }
-  return ' ' + name + '="' + $escape(value, true) + '"';
+  return ' ' + name + '="' + $escapeAttribute(value) + '"';
 }`,
-        needs: ["$string", "$escape"],
+        needs: ["$string", "$escapeAttribute"],
     },
     $attributes: {
         code: `const $commonAttrs = ${JSON.stringify(commonAttrs)};
@@ -257,7 +273,7 @@ function staticAttribute(name, kind, value) {
         if (kind === "non-nullish")
             return undefined;
     }
-    if (kind === "input-type")
+    if (kind === "button-type" || kind === "input-type")
         return undefined;
     return ` ${name}="${value}"`;
 }
@@ -628,7 +644,7 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
         if (literal)
             return String(literal.value);
         return {
-            code: `$escape(${valueCode(node, context)}${attribute ? ", true" : ""})`,
+            code: `${attribute ? "$escapeAttribute" : "$escape"}(${valueCode(node, context)})`,
         };
     }
     function attributes(tag, props, context, out) {
@@ -681,6 +697,12 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             if (!kind || (!hasSpread && seen.has(name))) {
                 unsupported(prop, `attribute ${name}`);
             }
+            if (kind === "button-type" &&
+                prop.value.type === "Literal" &&
+                (typeof prop.value.value !== "string" ||
+                    !buttonTypes.includes(prop.value.value))) {
+                unsupported(prop.value, "button.type (expected button, submit, or reset)");
+            }
             if (kind === "input-type" &&
                 prop.value.type === "Literal" &&
                 (typeof prop.value.value !== "string" ||
@@ -712,9 +734,21 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                     out.push(html);
                 continue;
             }
-            out.push({
-                code: `$attribute(${JSON.stringify(name)}, ${valueCode(prop.value, context)}, ${JSON.stringify(kind)})`,
-            });
+            const value = valueCode(prop.value, context);
+            // Inline the $attribute() branch these kinds take, so the name merges into the static markup.
+            if (kind === "property") {
+                out.push(` ${name}="`, { code: `$escapeAttribute(${value})` }, '"');
+            }
+            else if (kind === "attribute") {
+                out.push({
+                    code: `$optionalAttribute(${JSON.stringify(` ${name}="`)}, ${value})`,
+                });
+            }
+            else {
+                out.push({
+                    code: `$attribute(${JSON.stringify(name)}, ${value}, ${JSON.stringify(kind)})`,
+                });
+            }
         }
         if (tag === "template" && !seen.has("shadowrootmode")) {
             unsupported(props, 'shadow template attributes (expected shadowrootmode: "open")');
@@ -917,6 +951,12 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                 for (const item of children)
                     child(item, context, out, false, true);
                 return;
+            }
+            if (!importedFactory &&
+                tag?.type === "Identifier" &&
+                declarations.has(tag.name) &&
+                !context.bindings.has(tag.name)) {
+                unsupported(tag, `injected h component call (use ${tag.name}(h, ...) or import h from "hydro-js")`);
             }
             if (importedFactory && tag?.type === "Identifier") {
                 if (context.bindings.has(tag.name)) {

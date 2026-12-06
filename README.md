@@ -179,6 +179,10 @@ reads, ternaries, array literals (which may nest), and
 indexed loops for dense arrays and builds a mapped array only when passing it to
 a component.
 
+With an imported `h`, call local components as `h(Button, props)` (or use JSX).
+When passing `h` as a function parameter, call them directly as `Button(h, props)`
+instead. Pass `template` after `h` if the component declares it.
+
 - Use ordinary static HTML tags or static custom-element hosts. Void tags such
   as `img`, `input`, and `br` cannot have children. Use `h({ children: [...] })`
   or `h(h, null, ...children)` for fragments.
@@ -205,9 +209,10 @@ Use valid HTML nesting and trusted URLs: escaping text and quoted attributes
 does not validate URL schemes. The subset excludes raw-text and RCDATA tags
 (`script`, `style`, `title`, `textarea`), CSSOM-backed `style`, class objects,
 and special form property handling such as `input.value`. For portability,
-`input.type` must be lowercase, and `role`, `slot`, `<slot name>`, and
-`video.poster` must not be nullish when supplied. Unsupported syntax fails
-compilation; unsupported values or keys supplied via spreads fail rendering.
+`input.type` must be lowercase; `button.type` must be `button`, `submit`, or
+`reset`. `role`, `slot`, `<slot name>`, and `video.poster` must not be nullish
+when supplied. Unsupported syntax fails compilation; unsupported values or keys
+supplied via spreads fail rendering.
 
 Dynamic component tags, reactive bindings, lifecycle hooks, and live custom
 elements are outside the compiled subset. Use `withServerDOM()` to execute
@@ -299,8 +304,8 @@ their own component adapters still own upgrade behavior. Repeated activation
 disposes the previous activation before mounting the replacement, avoiding
 duplicate bindings. Setup errors other than `HydrationMismatchError` propagate.
 
-Hydro 2.0/2.1 remains supported through the legacy adoption/remount path; the
-adapter feature-detects the new API, so no premature dependency bump is needed.
+Hydro 2.1 remains supported through the legacy adoption/remount path; the
+adapter feature-detects the new API.
 Compiled imports remain static-only and cannot use Astro `client:*` directives.
 A separate normal runtime component can adopt equivalent compiled HTML through
 Hydro directly; there is no compiler hydration manifest or automatic state
@@ -357,13 +362,16 @@ the rendering code uses cookies or web storage. For Happy DOM options, call
 LinkeDOM is an opt-in alternative (requires `hydro-js` 2.1.0 or later). Select
 it with `setRenderer("linkedom")` before the first Hydro import, or pass
 `{ renderer: "linkedom" }` to `withServerDOM()`; Vite and Astro accept it in
-`hydroJS({ renderer: "linkedom" })`. Deno projects with an explicit import map
-can map `linkedom` to `npm:linkedom@0.18.15`.
+`hydroJS({ renderer: "linkedom" })`. Deno projects that import the local build
+can map `linkedom` to `npm:linkedom@0.18.15` and `parse5` to `npm:parse5@8.1.1`.
 
-Unlike Happy DOM and jsdom, LinkeDOM takes no `rendererOptions`, serializes
-child HTML with `innerHTML`, and has no browser location, per-window storage, or
-cookie jar. A session reset drops `document.cookie` assigned during rendering
-without touching process storage. The adapter makes `window.DocumentFragment`
+LinkeDOM SSR uses parse5 to serialize child HTML directly from the DOM, escaping
+text and attributes and preserving `<template>` content. In the renderer's
+document, `innerHTML`, `outerHTML`, and deep cloning use the current
+`template.content` for templates and elements that contain them. LinkeDOM takes
+no `rendererOptions` and has no browser location, per-window storage, or cookie
+jar. A session reset drops `document.cookie` assigned during rendering without
+touching process storage. The adapter makes `window.DocumentFragment`
 constructible, as Bausteine projection requires. Use Happy DOM or jsdom when
 components need other APIs LinkeDOM lacks.
 

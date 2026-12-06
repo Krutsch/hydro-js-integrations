@@ -1,6 +1,6 @@
 {
   "name": "hydro-js-integrations",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Integrations for Vite and Astro, and more",
   "type": "module",
   "exports": {
@@ -88,7 +88,8 @@
     "happy-dom": "^21.0.4",
     "jsdom": "^31.0.1",
     "linkedom": "^0.18.15",
-    "magic-string": "^1.4.5"
+    "magic-string": "^1.4.5",
+    "parse5": "^8.1.1"
   },
   "allowScripts": {
     "esbuild": true

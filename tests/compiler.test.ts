@@ -383,6 +383,20 @@ it("preserves source locations in compiler errors without parser locations", () 
   ).toThrow("example.ts:2:10: unsupported element tag");
 });
 
+it("explains how to call a local component with an injected factory", () => {
+  expect(() =>
+    compileSSR(
+      `
+      function Button(h, props) { return h("button", null, props.label); }
+      export function Page(h, props) { return h(Button, props); }
+    `,
+      { entries: ["Page"] },
+    ),
+  ).toThrow(
+    'unsupported injected h component call (use Button(h, ...) or import h from "hydro-js")',
+  );
+});
+
 it("preserves enumerated attributes and hidden until-found", async () => {
   const source = `
     export function Example(h, props) {
@@ -407,6 +421,45 @@ it("preserves enumerated attributes and hidden until-found", async () => {
     Example({ draggable: null, spellcheck: undefined, hidden: true }),
   ).toContain('<a href="#note" hidden="">Find</a>');
   await expectDOMParity(source, "Example", [props], [markup]);
+});
+
+it("preserves button types in literal, dynamic, and spread attributes", async () => {
+  const input = `
+    export function Example(h, props) {
+      return h("form", null,
+        h("button", { type: "button" }, "Open"),
+        h("button", { type: props.type }, "Save"),
+        h("button", { ...props.attrs }, "Reset"));
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const view = { type: "submit", attrs: { type: "reset" } };
+  const markup = Example(view);
+  expect(markup).toBe(
+    '<form><button type="button">Open</button>' +
+      '<button type="submit">Save</button>' +
+      '<button type="reset">Reset</button></form>',
+  );
+  await expectDOMParity(
+    input,
+    "Example",
+    [view],
+    [markup],
+    "argument",
+    domRenderers,
+  );
+  for (const type of ["BUTTON", "invalid", "", null, undefined]) {
+    expect(() => Example({ ...view, type })).toThrow(/button\.type/);
+    expect(() => Example({ ...view, attrs: { type } })).toThrow(/button\.type/);
+  }
+  expect(() =>
+    compileSSR(
+      'function Example(h) { return h("button", { type: "BUTTON" }); }',
+      { entries: ["Example"] },
+    ),
+  ).toThrow(/button\.type \(expected button, submit, or reset\)/);
 });
 
 it("merges attribute spreads and omits event props from the HTML", async () => {
@@ -485,12 +538,49 @@ it("escapes from the first special character in text and attributes", async () =
     "plain text",
     '&<>"\u00a0',
     `${"clean ".repeat(24)}&<>"\u00a0`,
+    '"a&&b"',
   ];
-  expect(values.map((value) => Example({ value }))).toEqual([
+  const expected = [
     '<p title="plain text">plain text</p>',
     '<p title="&amp;&lt;&gt;&quot;&nbsp;">&amp;&lt;&gt;"&nbsp;</p>',
     `<p title="${"clean ".repeat(24)}&amp;&lt;&gt;&quot;&nbsp;">${"clean ".repeat(24)}&amp;&lt;&gt;"&nbsp;</p>`,
+    '<p title="&quot;a&amp;&amp;b&quot;">"a&amp;&amp;b"</p>',
+  ];
+  // Repeat the batch so each call starts after another escaped value.
+  expect([...values, ...values].map((value) => Example({ value }))).toEqual([
+    ...expected,
+    ...expected,
   ]);
+});
+
+it("renders dynamic content attributes and reflected properties like $attribute()", async () => {
+  const input = `
+    export function Example(h, props) {
+      return h("a", { class: props.value, "data-id": props.value, href: props.value, title: props.value }, "Link");
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const views = [
+    { value: 'A & "B" <c>' },
+    { value: null },
+    { value: undefined },
+    { value: 0 },
+    { value: false },
+  ];
+  const markup = views.map((view) => Example(view));
+  expect(markup).toEqual([
+    '<a class="A &amp; &quot;B&quot; &lt;c&gt;" data-id="A &amp; &quot;B&quot; &lt;c&gt;" href="A &amp; &quot;B&quot; &lt;c&gt;" title="A &amp; &quot;B&quot; &lt;c&gt;">Link</a>',
+    '<a href="null" title="null">Link</a>',
+    '<a href="undefined" title="undefined">Link</a>',
+    '<a class="0" data-id="0" href="0" title="0">Link</a>',
+    '<a class="false" data-id="false" href="false" title="false">Link</a>',
+  ]);
+  expect(() => Example({ value: {} })).toThrow(
+    "Compiled Hydro SSR values must be strings, numbers, booleans, null or undefined",
+  );
+  await expectDOMParity(input, "Example", views, markup);
 });
 
 it("emits fragments and multiple shadow children with boolean flags", async () => {

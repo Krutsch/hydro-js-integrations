@@ -5,6 +5,7 @@ import {
   setRenderer,
   withServerDOM,
 } from "hydro-js-integrations/server";
+import { JSDOM } from "jsdom";
 
 let cleanups = 0;
 let mounts = 0;
@@ -42,6 +43,121 @@ await withServerDOM(
       document.createComment("keep"),
     );
     assert.equal(serialize(node), "&lt;script&gt;&amp;<!--keep-->");
+
+    const fallbackText = "Literal <em>example</em> & text";
+    const fallback = document.createElement("noscript");
+    fallback.textContent = fallbackText;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const svgLabel = document.createElementNS(svg.namespaceURI, "text");
+    const svgLabelText = "A < B & C";
+    svgLabel.append(document.createCDATASection(svgLabelText));
+    svg.append(svgLabel);
+    node.replaceChildren(fallback, svg);
+
+    const output = new JSDOM(`<!doctype html><body>${serialize(node)}</body>`)
+      .window.document;
+    const parsedFallback = output.querySelector("noscript");
+    assert.deepEqual(
+      {
+        fallbackText: parsedFallback?.textContent,
+        fallbackElements: parsedFallback?.childElementCount,
+        svgLabel: output.querySelector("svg text")?.textContent,
+      },
+      { fallbackText, fallbackElements: 0, svgLabel: svgLabelText },
+    );
+
+    const template = document.createElement("template");
+    template.setAttribute("shadowrootmode", "open");
+    const span = document.createElement("span");
+    span.setAttribute("data-value", 'literal &amp; "quoted"');
+    span.append("Shadow & text");
+    template.content.append(span);
+    node.replaceChildren(template);
+    assert.equal(
+      serialize(node),
+      '<template shadowrootmode="open"><span data-value="literal &amp;amp; &quot;quoted&quot;">Shadow &amp; text</span></template>',
+    );
+
+    const content = template.content;
+    template.innerHTML = "<p>Before</p>";
+    assert.equal(
+      serialize(node),
+      '<template shadowrootmode="open"><p>Before</p></template>',
+    );
+    template.innerHTML = "<p>After</p>";
+    assert.equal(content.firstChild?.textContent, "After");
+    content.append(" & more");
+    assert.equal(
+      serialize(node),
+      '<template shadowrootmode="open"><p>After</p> &amp; more</template>',
+    );
+    template.innerHTML = "";
+    assert.equal(
+      serialize(node),
+      '<template shadowrootmode="open"></template>',
+    );
+
+    const parsed = document.createElement("div");
+    parsed.innerHTML = "<template><p>Original</p></template>";
+    const parsedTemplate = parsed.firstElementChild;
+    const parsedContent = parsedTemplate.content;
+    assert.equal(serialize(parsed), "<template><p>Original</p></template>");
+    assert.equal(
+      parsed.cloneNode(true).outerHTML,
+      "<div><template><p>Original</p></template></div>",
+    );
+    parsedContent.replaceChildren();
+    assert.equal(serialize(parsed), "<template></template>");
+    assert.equal(parsed.innerHTML, "<template></template>");
+    assert.equal(parsedTemplate.content, parsedContent);
+    assert.equal(parsedContent.hasChildNodes(), false);
+    assert.equal(parsedTemplate.innerHTML, "");
+    parsedContent.append("New & text");
+    const editedTemplateMarkup = "<template>New &amp; text</template>";
+    assert.equal(serialize(parsed), editedTemplateMarkup);
+    assert.equal(parsed.innerHTML, editedTemplateMarkup);
+    assert.equal(parsedTemplate.innerHTML, "New &amp; text");
+
+    const deepClone = parsedTemplate.cloneNode(true);
+    assert.equal(serialize(deepClone), "New &amp; text");
+    assert.equal(deepClone.outerHTML, "<template>New &amp; text</template>");
+    assert.notEqual(deepClone.content.firstChild, parsedContent.firstChild);
+    assert.equal(serialize(parsedTemplate.cloneNode(false)), "");
+    deepClone.content.append(" copy");
+    assert.equal(parsedTemplate.innerHTML, "New &amp; text");
+    assert.equal(deepClone.innerHTML, "New &amp; text copy");
+
+    const parsedClone = parsed.cloneNode(true);
+    assert.equal(serialize(parsedClone), editedTemplateMarkup);
+    assert.equal(parsedClone.innerHTML, editedTemplateMarkup);
+    assert.equal(parsedClone.outerHTML, `<div>${editedTemplateMarkup}</div>`);
+    assert.equal(serialize(parsed.cloneNode(false)), "");
+
+    const host = document.createElement("test-host");
+    const addedTemplate = document.createElement("template");
+    addedTemplate.setAttribute("shadowrootmode", "open");
+    addedTemplate.content.append("Added");
+    host.append(addedTemplate, parsed);
+    const fragment = document.createDocumentFragment();
+    fragment.append(host);
+    const fragmentClone = fragment.cloneNode(true);
+    assert.equal(
+      serialize(fragmentClone.firstElementChild),
+      '<template shadowrootmode="open">Added</template><div><template>New &amp; text</template></div>',
+    );
+    assert.notEqual(
+      fragmentClone.querySelector("template").content.firstChild,
+      addedTemplate.content.firstChild,
+    );
+
+    const nested = document.createElement("template");
+    nested.innerHTML = "<div><template>Original</template></div>";
+    nested.content.querySelector("template").content.replaceChildren("Updated");
+    assert.equal(
+      nested.cloneNode(true).innerHTML,
+      "<div><template>Updated</template></div>",
+    );
+
     node.remove();
     library.hydro.linkedomRequest = "first";
     document.cookie = "request=first";

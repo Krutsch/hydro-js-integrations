@@ -16,6 +16,7 @@
         "hydro-js-integrations/server": "../../dist/server.js",
         "jsdom": "npm:jsdom@31.0.1",
         "linkedom": "npm:linkedom@0.18.15",
+        "parse5": "npm:parse5@8.1.1",
         "playwright": "npm:playwright@1.65.2",
         "preact": "npm:preact@10.29.7"
     }

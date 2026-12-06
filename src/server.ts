@@ -322,6 +322,9 @@ function serializeInWindow(
   elem: Element,
   serverWindow: typeof globalThis.window,
 ) {
+  if (serverSession?.serialize && serverSession.window === serverWindow) {
+    return serverSession.serialize(elem);
+  }
   return (
     elem.getHTML?.({
       serializableShadowRoots: true,

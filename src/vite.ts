@@ -80,11 +80,7 @@ function removeRuntimeImport(magic: MagicString, declaration: NamedImport) {
 function transformResult(magic: MagicString, id: string) {
   return {
     code: magic.toString(),
-    map: magic.generateMap({
-      hires: "boundary",
-      source: id,
-      includeContent: true,
-    }),
+    map: magic.generateMap({ hires: true, source: id, includeContent: true }),
   };
 }
 
