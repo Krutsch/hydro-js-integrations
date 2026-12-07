@@ -1,7 +1,318 @@
 import { getLineInfo, parse, } from "acorn";
 import MagicString from "magic-string";
+import { parseFragment } from "parse5";
 import { compiledSSRKey } from "./compiled-output.js";
 export class UnsupportedSSRSource extends SyntaxError {
+}
+export class UnsupportedClientSource extends SyntaxError {
+}
+export async function compileClient(source, { entries, filename }) {
+    if (!entries.length || new Set(entries).size !== entries.length) {
+        throw new TypeError("Hydro client compilation requires unique entry names");
+    }
+    const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
+    const magic = new MagicString(source);
+    const factoryImports = ast.body.flatMap((statement) => statement.type === "ImportDeclaration" &&
+        statement.source.value === "hydro-js"
+        ? statement.specifiers
+            .filter((specifier) => specifier.type === "ImportSpecifier" &&
+            specifier.imported.type === "Identifier" &&
+            specifier.imported.name === "h")
+            .map((specifier) => specifier.local.name)
+        : []);
+    const factory = factoryImports.length === 1 ? factoryImports[0] : undefined;
+    function unsupported(node, reason) {
+        const { line, column } = getLineInfo(source, node.start);
+        throw new UnsupportedClientSource(`${filename ?? "Hydro client"}:${line}:${column + 1}: unsupported ${reason}`);
+    }
+    if (!factory)
+        unsupported(ast, 'factory (expected one named h import from "hydro-js")');
+    let prefix = "__hydroClient";
+    while (source.includes(prefix))
+        prefix += "_";
+    const prelude = [
+        `import { createCompiledTemplate as ${prefix}Template, bindCompiledValue as ${prefix}Bind } from "hydro-js";`,
+    ];
+    const declarations = new Map(ast.body.flatMap((statement) => {
+        const declaration = statement.type === "ExportNamedDeclaration"
+            ? statement.declaration
+            : statement;
+        return declaration?.type === "FunctionDeclaration" && declaration.id
+            ? [[declaration.id.name, declaration]]
+            : [];
+    }));
+    for (const [entryIndex, entry] of entries.entries()) {
+        const declaration = declarations.get(entry);
+        if (!declaration || declaration.async || declaration.generator) {
+            unsupported(declaration ?? ast, `component ${entry} (expected a named synchronous function)`);
+        }
+        function checkBinding(node) {
+            if (node.type === "Identifier") {
+                if (node.name === factory)
+                    unsupported(node, "binding shadows the Hydro factory");
+            }
+            else if (node.type === "ObjectPattern") {
+                for (const property of node.properties) {
+                    if (property.type !== "Property")
+                        unsupported(property, "rest parameter");
+                    checkBinding(property.value);
+                }
+            }
+            else {
+                unsupported(node, "parameter or local binding");
+            }
+        }
+        declaration.params.forEach(checkBinding);
+        const statements = declaration.body.body;
+        const returned = statements.at(-1);
+        if (returned?.type !== "ReturnStatement" || !returned.argument) {
+            unsupported(declaration, "component body (expected a final return)");
+        }
+        for (const statement of statements.slice(0, -1)) {
+            if (statement.type !== "VariableDeclaration" ||
+                statement.kind !== "const") {
+                unsupported(statement, "component statement (expected const)");
+            }
+            statement.declarations.forEach(({ id }) => checkBinding(id));
+        }
+        const bindings = [];
+        let hasHoistedText = false;
+        function value(node, event = false) {
+            switch (node.type) {
+                case "Identifier":
+                case "Literal":
+                    break;
+                case "MemberExpression":
+                    value(node.object);
+                    if (node.computed)
+                        value(node.property);
+                    break;
+                case "ArrowFunctionExpression":
+                case "FunctionExpression":
+                    if (!event)
+                        unsupported(node, "function-valued text or attribute");
+                    break;
+                case "UnaryExpression":
+                    if (node.operator === "delete")
+                        unsupported(node, "mutation");
+                    value(node.argument);
+                    break;
+                case "BinaryExpression":
+                case "LogicalExpression":
+                    value(node.left);
+                    value(node.right);
+                    break;
+                case "ConditionalExpression":
+                    value(node.test);
+                    value(node.consequent, event);
+                    value(node.alternate, event);
+                    break;
+                case "TemplateLiteral":
+                    node.expressions.forEach((expression) => value(expression));
+                    break;
+                default:
+                    unsupported(node, "binding expression");
+            }
+            return source.slice(node.start, node.end);
+        }
+        function element(node, path, hoistText) {
+            if (node.type !== "CallExpression" ||
+                node.callee.type !== "Identifier" ||
+                node.callee.name !== factory) {
+                unsupported(node, "element (expected a static h call)");
+            }
+            const [tag, props, ...children] = node.arguments;
+            if (tag?.type !== "Literal" ||
+                typeof tag.value !== "string" ||
+                (!tags.has(tag.value) && !voidTags.has(tag.value))) {
+                unsupported(node, "element tag");
+            }
+            let attributes = "";
+            if (!(props?.type === "Literal" && props.value === null)) {
+                if (props?.type !== "ObjectExpression")
+                    unsupported(props ?? node, "props");
+                const seen = new Set();
+                for (const prop of props.properties) {
+                    if (prop.type !== "Property" ||
+                        prop.computed ||
+                        prop.method ||
+                        prop.kind !== "init") {
+                        unsupported(prop, "prop syntax");
+                    }
+                    const name = prop.key.type === "Identifier"
+                        ? prop.key.name
+                        : prop.key.type === "Literal"
+                            ? prop.key.value
+                            : undefined;
+                    if (typeof name !== "string" || seen.has(name))
+                        unsupported(prop, "prop name");
+                    seen.add(name);
+                    const event = /^on[a-z]+$/.test(name);
+                    if (!event && name !== "bind" && !attrKind(tag.value, name)) {
+                        unsupported(prop, `prop ${name}`);
+                    }
+                    if (!event &&
+                        name !== "bind" &&
+                        prop.value.type === "Literal" &&
+                        (typeof prop.value.value !== "string" ||
+                            !/[\r\0]/.test(prop.value.value))) {
+                        const kind = attrKind(tag.value, name);
+                        const propValue = prop.value.value;
+                        if (kind === "button-type" &&
+                            (typeof propValue !== "string" ||
+                                !buttonTypes.includes(propValue))) {
+                            unsupported(prop.value, "button.type (expected button, submit, or reset)");
+                        }
+                        if (kind === "input-type" &&
+                            (typeof propValue !== "string" ||
+                                propValue !== propValue.toLowerCase())) {
+                            unsupported(prop.value, "input.type (expected a lowercase string)");
+                        }
+                        if (typeof propValue === "string") {
+                            if (kind === "hidden" && propValue === "until-found") {
+                                attributes += ' hidden="until-found"';
+                            }
+                            else if (kind === "boolean" || kind === "hidden") {
+                                if (propValue)
+                                    attributes += ` ${name}=""`;
+                            }
+                            else {
+                                attributes += ` ${name}="${escapeStaticAttribute(propValue)}"`;
+                            }
+                        }
+                        else if (propValue === null ||
+                            typeof propValue === "boolean" ||
+                            typeof propValue === "number") {
+                            const html = staticAttribute(name, kind, propValue);
+                            if (html === undefined) {
+                                unsupported(prop.value, `nullish ${name} (not portable across Hydro DOM backends)`);
+                            }
+                            attributes += html;
+                        }
+                        else {
+                            unsupported(prop.value, `${name} value (expected a string, number, boolean or null)`);
+                        }
+                    }
+                    else {
+                        bindings.push({
+                            path,
+                            attribute: name,
+                            value: value(prop.value, event),
+                        });
+                    }
+                }
+            }
+            const childShapes = [];
+            let childMarkup = "";
+            children.forEach((child, index) => {
+                const childPath = [...path, index];
+                if (child.type === "CallExpression") {
+                    const compiled = element(child, childPath, hoistText);
+                    childShapes.push(compiled.shape);
+                    childMarkup += compiled.markup;
+                    return;
+                }
+                if (childShapes.at(-1) && !childShapes.at(-1).tag) {
+                    unsupported(child, "adjacent text children (wrap them in an element)");
+                }
+                if (hoistText &&
+                    child.type === "Literal" &&
+                    typeof child.value === "string" &&
+                    child.value !== "" &&
+                    !/[\r\0]/.test(child.value) &&
+                    !(index === 0 &&
+                        (tag.value === "pre" || tag.value === "textarea") &&
+                        child.value.startsWith("\n"))) {
+                    childShapes.push({ text: child.value, children: [] });
+                    hasHoistedText = true;
+                    childMarkup += escapeStaticText(child.value);
+                    return;
+                }
+                childShapes.push({ children: [] });
+                bindings.push({ path: childPath, value: value(child) });
+                childMarkup += " ";
+            });
+            if (voidTags.has(tag.value) && children.length) {
+                unsupported(node, `children on void element ${tag.value}`);
+            }
+            return {
+                markup: voidTags.has(tag.value)
+                    ? `<${tag.value}${attributes}>`
+                    : `<${tag.value}${attributes}>${childMarkup}</${tag.value}>`,
+                shape: { tag: tag.value, children: childShapes },
+            };
+        }
+        function checkShape(node, expected) {
+            if (!expected.tag) {
+                if (node.nodeName !== "#text")
+                    unsupported(returned, "HTML parser changes a text slot");
+                if (expected.text !== undefined &&
+                    (!("value" in node) || node.value !== expected.text)) {
+                    unsupported(returned, "HTML parser changes literal text");
+                }
+            }
+            else if (!("tagName" in node) ||
+                node.tagName !== expected.tag ||
+                node.childNodes.length !== expected.children.length) {
+                unsupported(returned, "HTML nesting changes the compiled DOM structure");
+            }
+            else {
+                node.childNodes.forEach((child, index) => checkShape(child, expected.children[index]));
+            }
+        }
+        function renderSkeleton(expression, hoistText) {
+            const { markup, shape } = element(expression, [], hoistText);
+            const fragment = parseFragment(markup);
+            if (fragment.childNodes.length !== 1)
+                unsupported(returned, "HTML root");
+            checkShape(fragment.childNodes[0], shape);
+            return markup;
+        }
+        let markup;
+        try {
+            markup = renderSkeleton(returned.argument, true);
+        }
+        catch (error) {
+            if (!hasHoistedText ||
+                !(error instanceof UnsupportedClientSource)) {
+                throw error;
+            }
+            bindings.length = 0;
+            markup = renderSkeleton(returned.argument, false);
+        }
+        const nodes = new Map([["", "root"]]);
+        const previousSiblings = new Map();
+        const setup = [];
+        function reference(path) {
+            const key = path.join(".");
+            const known = nodes.get(key);
+            if (known)
+                return known;
+            const parentPath = path.slice(0, -1);
+            const parent = reference(parentPath);
+            const parentKey = parentPath.join(".");
+            const index = path.at(-1);
+            const previous = previousSiblings.get(parentKey);
+            const start = previous && previous.index < index
+                ? previous
+                : { index: 0, name: `${parent}.firstChild` };
+            const name = `node${nodes.size}`;
+            nodes.set(key, name);
+            previousSiblings.set(parentKey, { index, name });
+            setup.push(`const ${name} = ${start.name}${".nextSibling".repeat(index - start.index)};`);
+            return name;
+        }
+        const assignments = bindings.map((binding, index) => `${prefix}Bind(${reference(binding.path)}, values[${index}]${binding.attribute ? `, ${JSON.stringify(binding.attribute)}` : ""});`);
+        const template = `${prefix}${entryIndex}`;
+        prelude.push(`const ${template} = ${prefix}Template(${JSON.stringify(markup)}, (root, values) => {
+${[...setup, ...assignments].join("\n")}
+});`);
+        magic.overwrite(returned.argument.start, returned.argument.end, `${template}([${bindings.map(({ value }) => value).join(", ")}])`);
+    }
+    const firstStatement = ast.body.find((statement) => statement.type !== "ExpressionStatement" ||
+        statement.directive === undefined);
+    magic.appendLeft(firstStatement.start, `${prelude.join("\n")}\n`);
+    return magic.toString();
 }
 const tags = new Set(("a abbr address article aside audio b bdi bdo blockquote button canvas caption cite code " +
     "colgroup data datalist dd del details dfn dialog div dl dt em fieldset figcaption figure " +
@@ -276,6 +587,12 @@ function staticAttribute(name, kind, value) {
     if (kind === "button-type" || kind === "input-type")
         return undefined;
     return ` ${name}="${value}"`;
+}
+function escapeStaticText(value) {
+    return value.replace(textPattern, (character) => entities[character]);
+}
+function escapeStaticAttribute(value) {
+    return value.replace(attrPattern, (character) => entities[character]);
 }
 function joinMarkup(pieces) {
     const terms = [];

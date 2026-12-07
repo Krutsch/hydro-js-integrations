@@ -218,7 +218,64 @@ Dynamic component tags, reactive bindings, lifecycle hooks, and live custom
 elements are outside the compiled subset. Use `withServerDOM()` to execute
 those components with Hydro's runtime.
 
-### Opt in from Vite or Astro
+## Compiled client templates
+
+`compileClient(source, { entries, filename? })` is an **async, opt-in build-time**
+API exported from `hydro-js-integrations/compiler`. The generated modules import
+`createCompiledTemplate` and `bindCompiledValue`, so they require `hydro-js`
+2.2.0 or later.
+
+```js
+import { compileClient } from "hydro-js-integrations/compiler";
+
+const code = await compileClient(
+  `
+  import { h } from "hydro-js";
+  export function Label({ text, select }) {
+    return h("a", { onclick: select }, text);
+  }
+`,
+  { entries: ["Label"], filename: "label.js" },
+);
+```
+
+As with `compileSSR`, lower JSX/TSX to JavaScript with the classic `h` factory
+first. Write the returned module to the client build, or return it from a bundler
+load/transform hook. Compilation itself belongs in Node/Deno, not the browser.
+The existing Vite/Astro defaults are unchanged; this API does not implicitly
+enable client compilation.
+
+The compiler serializes static skeletons with the same HTML attribute and
+escaping rules as `compileSSR`. Literal string children are inlined into the
+template; text the HTML parser would change stays a runtime text binding. It
+then verifies the HTML parser preserves the expected tree and emits direct node
+paths and binding calls. Unlike SSR, events and reactive
+values are retained. Hydro still owns reactivity, event properties, lifecycle
+cleanup, row movement and removal. Each render gets new nodes; only an unbound
+template is cached by the runtime. No rows are prerendered or reused across
+unrelated data identities.
+
+The initial subset is deliberately small: explicitly named synchronous
+functions, an imported (optionally aliased) `h`, optional `const` statements,
+and a final static intrinsic-element tree. Binding expressions support data
+reads, primitives, conditionals and event callbacks. Text values must be
+primitives or Hydro reactive values. Primitive text is never interpreted as
+HTML. Supported props follow the SSR subset, plus `bind` and event callbacks.
+Native event properties follow `h()` semantics, including `return false`.
+
+Dynamic tags/components, spreads, loops, adjacent text children, live custom
+elements, unsupported form props and parser-repaired nesting are rejected.
+Use ordinary Hydro for these cases; there is no silent fallback, hydration or
+new list reconciler. Side effects in data getters are outside this pure-template
+contract. Unsupported source reports its filename and location; runtime setup
+errors clean up partially attached bindings and propagate.
+
+Build the package and run `vitest run tests/compiler.test.ts
+tests/client-compiler.test.ts` plus `node --test
+tests/client-compiler.browser.mjs` for compiler parity, failure cases, strict
+CSP, events, text escaping, reactive updates and keyed row identity.
+
+## Opt in to compiled SSR from Vite or Astro
 
 With `hydroJS()` configured, select exports from a server-side module import:
 

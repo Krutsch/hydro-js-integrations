@@ -4,6 +4,7 @@
         "age": "P1D",
         "exclude": [
             "npm:bausteine",
+            "npm:hydro-js",
             "npm:hydro-js-integrations"
         ]
     },
@@ -11,13 +12,13 @@
         "bausteine": "npm:bausteine@1.4.5",
         "fresh": "jsr:@fresh/core@2.3.3",
         "hono": "jsr:@hono/hono@4.13.23",
-        "hydro-js": "npm:hydro-js@2.0.0",
+        "hydro-js": "npm:hydro-js@2.2.0",
         "hydro-js-integrations/server": "npm:hydro-js-integrations@1.0.5/server",
         "preact": "npm:preact@^10.29.1"
     },
     "tasks": {
         "build:client": "deno bundle --frozen-lockfile --platform browser --minify --output dist/panel.js shared/client.js",
-        "dev:hono": "deno task build:client && deno run --frozen --allow-env=DENO_DEPLOYMENT_ID,GITHUB_SHA,CI_COMMIT_SHA --allow-read --allow-net=127.0.0.1:8000 apps/deno/server.ts",
-        "dev:fresh": "deno task build:client && deno run --frozen --allow-env=DENO_DEPLOYMENT_ID,GITHUB_SHA,CI_COMMIT_SHA --allow-read --allow-net=127.0.0.1:8001 apps/fresh/server.ts"
+        "dev:hono": "deno task build:client && deno run --frozen --allow-env=DENO_DEPLOYMENT_ID,GITHUB_SHA,CI_COMMIT_SHA,WS_NO_BUFFER_UTIL,WS_NO_UTF_8_VALIDATE --allow-read --allow-net=127.0.0.1:8000 apps/deno/server.ts",
+        "dev:fresh": "deno task build:client && deno run --frozen --allow-env=DENO_DEPLOYMENT_ID,GITHUB_SHA,CI_COMMIT_SHA,WS_NO_BUFFER_UTIL,WS_NO_UTF_8_VALIDATE --allow-read --allow-net=127.0.0.1:8001 apps/fresh/server.ts"
     }
 }
