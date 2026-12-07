@@ -49,10 +49,11 @@ globalThis.app = {
 
 test("compiled rows preserve native events, attributes, text, identity and cleanup under strict CSP", async () => {
   const compiled = await compileClient(source, { entries: ["Row"] });
-  const hydro = await readFile(
-    new URL(import.meta.resolve("hydro-js")),
-    "utf8",
-  );
+  const hydroURL = new URL(import.meta.resolve("hydro-js"));
+  const [hydro, reactivity] = await Promise.all([
+    readFile(hydroURL, "utf8"),
+    readFile(new URL("reactivity.js", hydroURL), "utf8"),
+  ]);
   const browser = await chromium.launch();
   try {
     for (const [name, code] of [
@@ -78,10 +79,10 @@ test("compiled rows preserve native events, attributes, text, identity and clean
             contentType: "text/javascript",
             body: code.replaceAll('"hydro-js"', '"/hydro.js"'),
           });
-        if (path === "/hydro.js")
+        if (path === "/hydro.js" || path === "/reactivity.js")
           return route.fulfill({
             contentType: "text/javascript",
-            body: hydro,
+            body: path === "/hydro.js" ? hydro : reactivity,
           });
         return route.fulfill({ status: 404 });
       });

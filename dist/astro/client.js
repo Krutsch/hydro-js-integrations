@@ -1,16 +1,13 @@
 import { html, internals, render } from "hydro-js";
-import * as hydro from "hydro-js";
+import { hydrate, HydrationMismatchError } from "hydro-js/hydrate";
 import { adaptComponent } from "./adapt.js";
 const unmounts = new WeakMap();
-function supportsHydration(library) {
-    return "hydrate" in library && typeof library.hydrate === "function";
-}
 function hasBindings(node) {
     if ((node.nodeType === 1 || node.nodeType === 3) &&
         internals.allNodeChanges.has(node)) {
         return true;
     }
-    for (const child of node.childNodes) {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
         if (hasBindings(child))
             return true;
     }
@@ -19,7 +16,6 @@ function hasBindings(node) {
 function preserveIslandState(element, node) {
     const document = element.ownerDocument;
     const active = document.activeElement;
-    const roots = node.nodeType === 1 ? [node] : node.children;
     let restoreFocus;
     function copyState(previous, next) {
         if (previous.localName !== next.localName ||
@@ -88,14 +84,21 @@ function preserveIslandState(element, node) {
                 }
             };
         }
-        copyChildren(previous.children, next.children);
+        copyChildren(previous, next);
     }
     function copyChildren(previous, next) {
-        for (let index = 0; index < Math.min(previous.length, next.length); index++) {
-            copyState(previous[index], next[index]);
+        for (let from = previous.firstElementChild, to = next.firstElementChild; from && to; from = from.nextElementSibling, to = to.nextElementSibling) {
+            copyState(from, to);
         }
     }
-    copyChildren(element.children, roots);
+    if (node.nodeType === 1) {
+        const previous = element.firstElementChild;
+        if (previous)
+            copyState(previous, node);
+    }
+    else {
+        copyChildren(element, node);
+    }
     return restoreFocus;
 }
 function mountBoundTree(element, node) {
@@ -140,21 +143,20 @@ export default (element) => async (Component, props, { default: children, ...slo
     });
     const previousUnmount = unmounts.get(element);
     let adopted = false;
-    const attach = supportsHydration(hydro) ? hydro.hydrate : undefined;
-    if (attach && !previousUnmount && element.hasChildNodes()) {
+    if (!previousUnmount && element.hasChildNodes()) {
         try {
-            unmounts.set(element, attach(node, element));
+            unmounts.set(element, hydrate(node, element));
             adopted = true;
         }
         catch (error) {
-            if (!(error instanceof Error) || error.name !== "HydrationMismatchError")
+            if (!(error instanceof HydrationMismatchError))
                 throw error;
-            console.warn(`[hydro-js] ${error.message}; remounting the Astro island.`);
+            console.warn(`[hydro-js] ${error.message}; using the Astro adoption/remount fallback.`);
         }
     }
     if (!adopted) {
         const restoreFocus = preserveIslandState(element, node);
-        if (attach || hasBindings(node)) {
+        if (previousUnmount || hasBindings(node)) {
             previousUnmount?.();
             unmounts.set(element, mountBoundTree(element, node));
         }

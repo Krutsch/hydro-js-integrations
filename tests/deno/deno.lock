@@ -24,12 +24,12 @@
     "jsr:@std/uuid@^1.0.9": "1.1.1",
     "npm:@opentelemetry/api@^1.9.0": "1.10.0",
     "npm:@preact/signals@^2.5.1": "2.9.4_preact@10.29.7_preact-render-to-string@6.8.2",
-    "npm:bausteine@1.4.5": "1.4.5_hydro-js@2.2.0",
+    "npm:bausteine@1.4.5": "1.4.5_hydro-js@2.3.1",
     "npm:esbuild-wasm@~0.25.11": "0.25.12",
     "npm:esbuild@0.25.7": "0.25.7",
     "npm:esbuild@~0.25.5": "0.25.7",
     "npm:happy-dom@21.0.4": "21.0.4",
-    "npm:hydro-js@2.2.0": "2.2.0",
+    "npm:hydro-js@2.3.1": "2.3.1",
     "npm:jsdom@31.0.1": "31.0.1",
     "npm:linkedom@0.18.15": "0.18.15",
     "npm:parse5@8.1.1": "8.1.1",
@@ -423,7 +423,7 @@
     "@webreflection/custom-elements-upgrade@0.1.4": {
       "integrity": "sha512-gCRV9bImUc8oR+0N1YE+1etW5qaWpd4lUJeagBZfdZa6WIJ5fnihM1x6ngiKG/ND1kFNlqxE8fDkwJts7pwXBA=="
     },
-    "bausteine@1.4.5_hydro-js@2.2.0": {
+    "bausteine@1.4.5_hydro-js@2.3.1": {
       "integrity": "sha512-Abao25pqKsK+nayhW/sA9gICcqH+uvy+BUNIBThGJ71FC1n+y8tutA9df2a5v6NirOm/LZGl60hV/MDCId9ZYw==",
       "dependencies": [
         "@webreflection/custom-elements-builtin",
@@ -605,8 +605,8 @@
         "entities@7.0.1"
       ]
     },
-    "hydro-js@2.2.0": {
-      "integrity": "sha512-xtaAbrodF22kYq+K7Bs8GU08n7NAuCrsifpApjNPQvmFR14y1AeTAcpgEg6IfEikTpyZDT6MtyzYL7bAnreZnQ=="
+    "hydro-js@2.3.1": {
+      "integrity": "sha512-1QEuuHj5M7sJh96avcGvHiDVWqkpzBHJObXSytlRBohvyxVQ+28QTNz8hocylkBiV+io1gJ4mQv4v8CKR0/Uyg=="
     },
     "is-alphabetical@2.0.1": {
       "integrity": "sha512-FWyyY60MeTNyeSRpkM2Iry0G9hpr7/9kD40mD/cGQEuilcZYS4okz8SN2Q6rLCJ8gbCt6fN+rC+6tMGS99LaxQ=="
@@ -789,7 +789,7 @@
       "jsr:@hono/hono@4.13.7",
       "npm:bausteine@1.4.5",
       "npm:happy-dom@21.0.4",
-      "npm:hydro-js@2.2.0",
+      "npm:hydro-js@2.3.1",
       "npm:jsdom@31.0.1",
       "npm:linkedom@0.18.15",
       "npm:parse5@8.1.1",

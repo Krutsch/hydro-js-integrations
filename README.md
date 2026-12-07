@@ -2,8 +2,11 @@
 
 ## Getting started
 
+Integrations 2.2 requires `hydro-js@^2.3.1`. Upgrade Hydro alongside this
+package if your project pins an older version.
+
 ```sh
-npm i hydro-js-integrations
+npm i hydro-js@^2.3.1 hydro-js-integrations
 ```
 
 This package exposes these integration entry points:
@@ -221,9 +224,8 @@ those components with Hydro's runtime.
 ## Compiled client templates
 
 `compileClient(source, { entries, filename? })` is an **async, opt-in build-time**
-API exported from `hydro-js-integrations/compiler`. The generated modules import
-`createCompiledTemplate` and `bindCompiledValue`, so they require `hydro-js`
-2.2.0 or later.
+API exported from `hydro-js-integrations/compiler`. The generated modules use
+Hydro's `createCompiledTemplate` and `bindCompiledValue` APIs.
 
 ```js
 import { compileClient } from "hydro-js-integrations/compiler";
@@ -347,22 +349,23 @@ plugins: [hydroJS({ renderer: "happy-dom" })];
 
 ## Astro
 
-With Hydro 2.2 or later, the client adapter first calls Hydro's public
-`hydrate(candidate, container)` primitive for a matching plain HTML/JSX island.
+The client adapter requires Hydro 2.3.1 or later and imports
+`hydrate(candidate, container)` from the optional `hydro-js/hydrate` entry
+for a matching plain HTML/JSX island.
 Core owns binding, event, and lifecycle adoption; this package owns Astro
 activation and `astro:unmount`. Existing elements, focused inputs, edits, and
 selections survive matching activation, and two-way state starts from the live
 controls.
 
-A structural mismatch logs its location and explicitly remounts only that
-island, using the existing form-state/focus preservation path. Custom elements,
-shadow roots, templates, and pre-initialized `view()` trees use this fallback;
-their own component adapters still own upgrade behavior. Repeated activation
+A structural mismatch logs its location and uses a fallback for that island.
+It preserves form state and focus between compatible elements at corresponding
+sibling positions, ignoring intervening text and comments. Bound trees remount;
+unbound trees retain the legacy static-reuse path. Custom elements, shadow
+roots, templates, and pre-initialized `view()` trees use this fallback; their
+own component adapters still own upgrade behavior. Repeated activation
 disposes the previous activation before mounting the replacement, avoiding
 duplicate bindings. Setup errors other than `HydrationMismatchError` propagate.
 
-Hydro 2.1 remains supported through the legacy adoption/remount path; the
-adapter feature-detects the new API.
 Compiled imports remain static-only and cannot use Astro `client:*` directives.
 A separate normal runtime component can adopt equivalent compiled HTML through
 Hydro directly; there is no compiler hydration manifest or automatic state
@@ -416,11 +419,11 @@ the rendering code uses cookies or web storage. For Happy DOM options, call
 `setRenderer("happy-dom")` before the first `getLibrary()` call, or pass
 `{ renderer: "happy-dom" }` to `withServerDOM()`.
 
-LinkeDOM is an opt-in alternative (requires `hydro-js` 2.1.0 or later). Select
-it with `setRenderer("linkedom")` before the first Hydro import, or pass
-`{ renderer: "linkedom" }` to `withServerDOM()`; Vite and Astro accept it in
-`hydroJS({ renderer: "linkedom" })`. Deno projects that import the local build
-can map `linkedom` to `npm:linkedom@0.18.15` and `parse5` to `npm:parse5@8.1.1`.
+LinkeDOM is an opt-in alternative. Select it with `setRenderer("linkedom")`
+before the first Hydro import, or pass `{ renderer: "linkedom" }` to
+`withServerDOM()`; Vite and Astro accept it in `hydroJS({ renderer: "linkedom" })`.
+Deno projects that import the local build can map `linkedom` to
+`npm:linkedom@0.18.15` and `parse5` to `npm:parse5@8.1.1`.
 
 LinkeDOM SSR uses parse5 to serialize child HTML directly from the DOM, escaping
 text and attributes and preserving `<template>` content. In the renderer's

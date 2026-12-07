@@ -62,9 +62,15 @@ before(async () => {
   remoteServer.listen(0, "127.0.0.1");
   await once(remoteServer, "listening");
   remoteOrigin = `http://127.0.0.1:${remoteServer.address().port}`;
+  const hydroURL = new URL(import.meta.resolve("hydro-js"));
+  const [hydro, reactivity] = await Promise.all([
+    readFile(hydroURL),
+    readFile(new URL("reactivity.js", hydroURL)),
+  ]);
   const modules = new Map([
     ["/render.js", entry],
-    ["/hydro.js", await readFile(new URL(import.meta.resolve("hydro-js")))],
+    ["/hydro.js", hydro],
+    ["/reactivity.js", reactivity],
   ]);
   server = createServer((request, response) => {
     if (request.url === "/unavailable") return request.socket.destroy();

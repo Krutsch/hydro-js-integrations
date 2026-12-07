@@ -138,8 +138,7 @@ describe("Astro client hydrator", () => {
 
     const input = host.querySelector<HTMLInputElement>("input")!;
     expect(host.querySelector("details")?.open).toBe(true);
-    const library = await import("hydro-js");
-    if ("hydrate" in library) expect(input).toBe(original);
+    expect(input).toBe(original);
     expect(
       host.querySelector<HTMLInputElement>("input[type=checkbox]")?.checked,
     ).toBe(true);
@@ -165,11 +164,58 @@ describe("Astro client hydrator", () => {
     text("Client update");
 
     expect(host.textContent).toBe("Client update");
-    if ("hydrate" in library) expect(host.firstElementChild).toBe(original);
+    expect(host.firstElementChild).toBe(original);
     host.dispatchEvent(new Event("astro:unmount"));
     text("After unmount");
     expect(host.childNodes).toHaveLength(0);
     unset(text);
+  });
+
+  it("preserves edits across fragment roots on a late mismatch", async () => {
+    const activate = await loadHydrator();
+    const { h, reactive, setGlobalSchedule, unset } = await import("hydro-js");
+    setGlobalSchedule(false);
+    const host = createHost();
+    host.setAttribute("ssr", "");
+    host.innerHTML =
+      '<input name="a" value="A"> between <section><input name="b" value="B"><b>Stale</b></section>';
+    const [first, second] = host.querySelectorAll("input");
+    first.value = "First edit";
+    second.value = "Second edit";
+    second.focus();
+    second.setSelectionRange(1, 4);
+    const label = reactive("Ready");
+    try {
+      await activate(host)(
+        () => {
+          const fragment = document.createDocumentFragment();
+          fragment.append(
+            h("input", { name: "a", value: "A" }),
+            " between ",
+            h(
+              "section",
+              null,
+              h("input", { name: "b", value: "B" }),
+              h("b", null, label),
+            ),
+          );
+          return fragment;
+        },
+        {},
+        {},
+      );
+      const [a, b] = host.querySelectorAll("input");
+      expect(b).not.toBe(second);
+      expect([a.value, b.value]).toEqual(["First edit", "Second edit"]);
+      expect(document.activeElement).toBe(b);
+      expect([b.selectionStart, b.selectionEnd]).toEqual([1, 4]);
+      label("Updated");
+      expect(host.querySelector("b")?.textContent).toBe("Updated");
+      host.dispatchEvent(new Event("astro:unmount"));
+      expect(host.childNodes).toHaveLength(0);
+    } finally {
+      unset(label);
+    }
   });
 
   it("activates two-way state and releases listeners on repeated activation", async () => {
@@ -186,16 +232,14 @@ describe("Astro client hydrator", () => {
     original.setSelectionRange(1, 4);
     const name = reactive("Original");
     const activate = createHydrator(host);
-    const Component = () => html`<input two-way=${name}>`;
+    const Component = () => html`<input two-way=${name} />`;
     try {
       await activate(Component, {}, {});
       const first = host.querySelector("input")!;
       expect(first.value).toBe("Edited");
       expect([first.selectionStart, first.selectionEnd]).toEqual([1, 4]);
-      if ("hydrate" in library) {
-        expect(first).toBe(original);
-        expect(getValue(name)).toBe("Edited");
-      }
+      expect(first).toBe(original);
+      expect(getValue(name)).toBe("Edited");
       first.value = "Typed";
       first.dispatchEvent(new Event("input"));
       expect(getValue(name)).toBe("Typed");
@@ -234,6 +278,64 @@ describe("Astro client hydrator", () => {
     expect(host.querySelector('astro-slot[name="toolbar"]')?.textContent).toBe(
       "Tools",
     );
+  });
+
+  it("keeps the legacy static reuse path at a custom-element boundary", async () => {
+    const activate = await loadHydrator();
+    const { h } = await import("hydro-js");
+    window.customElements.define(
+      "hydro-static-panel",
+      class extends HTMLElement {},
+    );
+    const host = createHost();
+    host.setAttribute("ssr", "");
+    host.innerHTML = "<hydro-static-panel></hydro-static-panel>";
+    const original = host.firstElementChild!;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await activate(host)(() => h("hydro-static-panel", null), {}, {});
+      expect(host.firstElementChild).toBe(original);
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "registered custom elements require an adapter",
+        ),
+      );
+      host.dispatchEvent(new Event("astro:unmount"));
+      expect(host.childNodes).toHaveLength(0);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("propagates setup errors that are not Hydro hydration mismatches", async () => {
+    const createHydrator = await loadHydrator();
+    const { onRender, setGlobalSchedule } = await import("hydro-js");
+    setGlobalSchedule(false);
+    const host = createHost();
+    host.setAttribute("ssr", "");
+    host.innerHTML = "<p>Server</p>";
+    const error = new Error("Component setup failed");
+    error.name = "HydrationMismatchError";
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(
+        createHydrator(host)(
+          () => {
+            const node = document.createElement("p");
+            node.textContent = "Server";
+            onRender(() => {
+              throw error;
+            }, node);
+            return node;
+          },
+          {},
+          {},
+        ),
+      ).rejects.toBe(error);
+      expect(warning).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("normalizes text component results before attaching slots", async () => {
