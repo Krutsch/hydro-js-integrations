@@ -36,8 +36,7 @@ function preserveIslandState(
     }
 
     let selection:
-      | Parameters<HTMLInputElement["setSelectionRange"]>
-      | undefined;
+      Parameters<HTMLInputElement["setSelectionRange"]> | undefined;
     const tag = previous.localName;
     if (tag === "input" || tag === "textarea") {
       const from = previous as HTMLInputElement | HTMLTextAreaElement;

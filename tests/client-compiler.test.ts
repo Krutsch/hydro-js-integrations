@@ -102,6 +102,17 @@ it("serializes static text and attributes with HTML escaping", async () => {
   expect(code).not.toContain("data:text/javascript");
 });
 
+it("keeps a reflected nullish option value in the client skeleton", async () => {
+  const code = await compileClient(
+    `import { h } from "hydro-js";
+    export function View() {
+      return h("select", null, h("option", { value: null }, "Default"));
+    }`,
+    { entries: ["View"] },
+  );
+  expect(code).toContain('<option value=\\"null\\">Default</option>');
+});
+
 it("reports invalid static types at their original client-source location", async () => {
   await expect(
     compileClient(
@@ -111,9 +122,7 @@ export function View() {
 }`,
       { entries: ["View"], filename: "view.js" },
     ),
-  ).rejects.toThrow(
-    /view\.js:3:\d+: unsupported button\.type/,
-  );
+  ).rejects.toThrow(/view\.js:3:\d+: unsupported button\.type/);
   for (const [props, error] of [
     ["{ role: null }", /view\.js:3:\d+: unsupported nullish role/],
     ["{ title: /x/ }", /view\.js:3:\d+: unsupported title value/],
@@ -149,6 +158,42 @@ it("preserves the hashbang and module directive prologue", async () => {
   expect(body[2].type).toBe("ImportDeclaration");
 });
 
+it("compiles static SVG, raw text, and generic attributes into templates", async () => {
+  const code = await compileClient(
+    `
+    import { h } from "hydro-js";
+    export function View({ label, select }) {
+      return h("div", { tabindex: "0" },
+        h("style", null, "a > b { color: red }"),
+        h("svg", { viewBox: "0 0 20 20", "aria-label": label, onclick: select },
+          h("path", { d: "M0 0L20 20", "data-label": label })),
+        h("span", null, label),
+        h("input", { defaultValue: "a&b" }));
+    }
+  `,
+    { entries: ["View"] },
+  );
+  expect(code).toContain(
+    '<div tabindex=\\"0\\"><style>a > b { color: red }</style><svg viewBox=\\"0 0 20 20\\"><path d=\\"M0 0L20 20\\"></path></svg><span> </span><input value=\\"a&amp;b\\"></div>',
+  );
+  expect(code).toContain('"aria-label"');
+  expect(code).toContain('"data-label"');
+});
+
+it("hoists foreign style text and binds HTML props inside foreignObject", async () => {
+  const code = await compileClient(
+    `import { h } from "hydro-js";
+    export function View({ label }) {
+      return h("svg", null, h("style", null, '.a::after { content: "&amp;"; }'),
+        h("foreignObject", null, h("span", { title: label }, label)));
+    }`,
+    { entries: ["View"] },
+  );
+  expect(code).toContain("&amp;amp;");
+  expect(code).toContain("<foreignObject><span> </span></foreignObject>");
+  expect(code).toContain('values[0], "title"');
+});
+
 it("rejects unsupported or parser-repaired source rather than changing its meaning", async () => {
   const cases = [
     ['h("p", null, h("div", null))', /HTML root/],
@@ -159,6 +204,11 @@ it("rejects unsupported or parser-repaired source rather than changing its meani
     ['h("p", null, props.items.map(item => item))', /static h call/],
     ['h("input", { value: props.value })', /prop value/],
     ['h("input", null, "child")', /children on void/],
+    ['h("svg", { viewBox: props.box })', /dynamic viewBox on <svg>/],
+    ['h("svg", null, h("path", { d: props.d }))', /dynamic d on <path>/],
+    ['h("template", null, h("b", null))', /HTML nesting/],
+    ['h("plaintext", null)', /element tag/],
+    ['h("style", null, "</style>")', /<style> text containing its end tag/],
   ] as const;
   for (const [expression, error] of cases) {
     await expect(

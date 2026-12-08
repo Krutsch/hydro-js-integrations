@@ -177,25 +177,49 @@ For this form, the source imports `h` and exports a declaration such as
 Local components and synchronous compiled sibling imports can receive JSX props
 and children. Destructure `children` from the props to render them; the array
 preserves the original argument order and spreads. The compiler accepts property
-reads, ternaries, array literals (which may nest), and
+reads, literal index reads such as `items[0]`, ternaries, array literals (which may nest), and
 `.map((item, index) => ...)` as a child list, with or without a spread. It uses
 indexed loops for dense arrays and builds a mapped array only when passing it to
-a component.
+a component. Lists outside conditionals append to the component's result
+directly. Non-entry components that destructure plain props receive them as
+positional arguments when a JSX call passes exactly those props in the same
+order. Other calls go through an object-props wrapper, so props are still
+evaluated in source order.
 
 With an imported `h`, call local components as `h(Button, props)` (or use JSX).
 When passing `h` as a function parameter, call them directly as `Button(h, props)`
 instead. Pass `template` after `h` if the component declares it.
 
-- Use ordinary static HTML tags or static custom-element hosts. Void tags such
-  as `img`, `input`, and `br` cannot have children. Use `h({ children: [...] })`
-  or `h(h, null, ...children)` for fragments.
+- Use any static element name: HTML (including `html`, `head`, `body`), SVG
+  and MathML (with their case, such as `foreignObject`), and custom elements.
+  `plaintext` is rejected. Void tags such as `img`, `input`, and `br` cannot
+  have children. Use `h({ children: [...] })` or `h(h, null, ...children)` for
+  fragments.
+- HTML raw-text elements (`script`, `style`, `iframe`, `noembed`, `noframes`,
+  `xmp`) accept only text children and emit them unescaped. If the combined
+  text contains the element's end tag (or `<!--` in `script`), compilation or
+  rendering fails, even when the token spans several children.
+  `title` and `textarea` accept only text children, which are escaped. A
+  leading newline in `pre`, `listing`, and `textarea` is preserved. A plain
+  `h("template")` cannot have children; use the `template()` helper below.
+  Raw-text children are trusted code: never pass user input to them.
+- Text in SVG and MathML is escaped, including inside SVG `style`. Embedded
+  HTML, such as the children of SVG `foreignObject`, follows HTML rules. Use a
+  literal `encoding` value when embedding HTML in MathML `annotation-xml`.
+  Keep namespace-sensitive markup with its parent when passing prerendered JSX
+  children or composing compiled imports across namespaces.
 - Strings, numbers, booleans, `null`, and `undefined` follow Hydro's text
   coercion. In particular, `false` renders as text; use an empty string or an
   empty child list when nothing should render.
-- Static props and object spreads accept supported HTML attributes. `class`,
-  `data-*`, and `aria-*` omit nullish values; reflected string properties such
-  as `id` and `title` stringify them. Hydro's boolean attributes use truthiness
-  and emit an empty value when present. `on*` props are omitted, not attached.
+- Static props and object spreads accept lowercase attribute names. On SVG
+  and MathML elements they also accept the camelCase names the HTML parser
+  adjusts (such as `viewBox`).
+  Property names such as `className` or `tabIndex` are rejected. `class`,
+  `data-*`, `aria-*`, and other attributes omit nullish values; reflected
+  string properties such as `id`, `title`, and `option.value` stringify them.
+  `style` takes a string emitted verbatim, while Hydro's DOM runtime normalizes
+  it via CSSOM. Hydro's boolean attributes use truthiness and emit an empty
+  value when present. `on*` props are omitted, not attached.
 - `draggable` and `spellcheck` keep their explicit values, including `false`;
   `hidden` also preserves the distinct `"until-found"` state. The server JSX
   factory from `getLibrary()` and `withServerDOM()` matches this behavior for
@@ -209,9 +233,9 @@ instead. Pass `template` after `h` if the component declares it.
   `content`.
 
 Use valid HTML nesting and trusted URLs: escaping text and quoted attributes
-does not validate URL schemes. The subset excludes raw-text and RCDATA tags
-(`script`, `style`, `title`, `textarea`), CSSOM-backed `style`, class objects,
-and special form property handling such as `input.value`. For portability,
+does not validate URL schemes. The subset excludes style and class objects
+and special form property handling such as `input.value`; use
+`input.defaultValue`, which serializes as the `value` attribute. For portability,
 `input.type` must be lowercase; `button.type` must be `button`, `submit`, or
 `reset`. `role`, `slot`, `<slot name>`, and `video.poster` must not be nullish
 when supplied. Unsupported syntax fails compilation; unsupported values or keys
@@ -263,6 +287,8 @@ and a final static intrinsic-element tree. Binding expressions support data
 reads, primitives, conditionals and event callbacks. Text values must be
 primitives or Hydro reactive values. Primitive text is never interpreted as
 HTML. Supported props follow the SSR subset, plus `bind` and event callbacks.
+SVG and MathML attributes must be static, because their DOM properties are
+read-only; events, `data-*`, and `aria-*` may still be bound.
 Native event properties follow `h()` semantics, including `return false`.
 
 Dynamic tags/components, spreads, loops, adjacent text children, live custom

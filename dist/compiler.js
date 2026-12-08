@@ -115,18 +115,21 @@ export async function compileClient(source, { entries, filename }) {
             }
             return source.slice(node.start, node.end);
         }
-        function element(node, path, hoistText) {
+        function element(node, path, hoistText, scope = "html") {
             if (node.type !== "CallExpression" ||
                 node.callee.type !== "Identifier" ||
                 node.callee.name !== factory) {
                 unsupported(node, "element (expected a static h call)");
             }
             const [tag, props, ...children] = node.arguments;
-            if (tag?.type !== "Literal" ||
-                typeof tag.value !== "string" ||
-                (!tags.has(tag.value) && !voidTags.has(tag.value))) {
+            if (tag?.type !== "Literal" || !isElementTag(tag.value)) {
                 unsupported(node, "element tag");
             }
+            const lowerTag = tag.value.toLowerCase();
+            const namespace = elementNamespace(scope, lowerTag);
+            const inForeign = namespace !== "html";
+            const rawText = !inForeign && rawTextTags.has(lowerTag);
+            const isVoid = !inForeign && voidTags.has(lowerTag);
             let attributes = "";
             if (!(props?.type === "Literal" && props.value === null)) {
                 if (props?.type !== "ObjectExpression")
@@ -148,15 +151,17 @@ export async function compileClient(source, { entries, filename }) {
                         unsupported(prop, "prop name");
                     seen.add(name);
                     const event = /^on[a-z]+$/.test(name);
-                    if (!event && name !== "bind" && !attrKind(tag.value, name)) {
+                    const kind = event || name === "bind"
+                        ? undefined
+                        : attrKind(lowerTag, name, inForeign);
+                    if (!event && name !== "bind" && !kind) {
                         unsupported(prop, `prop ${name}`);
                     }
-                    if (!event &&
-                        name !== "bind" &&
+                    if (kind &&
                         prop.value.type === "Literal" &&
                         (typeof prop.value.value !== "string" ||
                             !/[\r\0]/.test(prop.value.value))) {
-                        const kind = attrKind(tag.value, name);
+                        const attr = serializedAttr(lowerTag, name, inForeign);
                         const propValue = prop.value.value;
                         if (kind === "button-type" &&
                             (typeof propValue !== "string" ||
@@ -174,16 +179,16 @@ export async function compileClient(source, { entries, filename }) {
                             }
                             else if (kind === "boolean" || kind === "hidden") {
                                 if (propValue)
-                                    attributes += ` ${name}=""`;
+                                    attributes += ` ${attr}=""`;
                             }
                             else {
-                                attributes += ` ${name}="${escapeStaticAttribute(propValue)}"`;
+                                attributes += ` ${attr}="${escapeStaticAttribute(propValue)}"`;
                             }
                         }
                         else if (propValue === null ||
                             typeof propValue === "boolean" ||
                             typeof propValue === "number") {
-                            const html = staticAttribute(name, kind, propValue);
+                            const html = staticAttribute(attr, kind, propValue);
                             if (html === undefined) {
                                 unsupported(prop.value, `nullish ${name} (not portable across Hydro DOM backends)`);
                             }
@@ -194,6 +199,12 @@ export async function compileClient(source, { entries, filename }) {
                         }
                     }
                     else {
+                        if (inForeign &&
+                            !event &&
+                            name !== "bind" &&
+                            !dataAriaAttr.test(name)) {
+                            unsupported(prop, `dynamic ${name} on <${tag.value}> (SVG and MathML attributes must be static)`);
+                        }
                         bindings.push({
                             path,
                             attribute: name,
@@ -204,10 +215,11 @@ export async function compileClient(source, { entries, filename }) {
             }
             const childShapes = [];
             let childMarkup = "";
+            const childrenScope = childMarkupScope(namespace, lowerTag, props);
             children.forEach((child, index) => {
                 const childPath = [...path, index];
                 if (child.type === "CallExpression") {
-                    const compiled = element(child, childPath, hoistText);
+                    const compiled = element(child, childPath, hoistText, childrenScope);
                     childShapes.push(compiled.shape);
                     childMarkup += compiled.markup;
                     return;
@@ -220,23 +232,29 @@ export async function compileClient(source, { entries, filename }) {
                     typeof child.value === "string" &&
                     child.value !== "" &&
                     !/[\r\0]/.test(child.value) &&
-                    !(index === 0 &&
-                        (tag.value === "pre" || tag.value === "textarea") &&
+                    !(!inForeign &&
+                        index === 0 &&
+                        leadingNewlineTags.has(lowerTag) &&
                         child.value.startsWith("\n"))) {
+                    if (rawText &&
+                        (child.value.toLowerCase().includes(`</${lowerTag}`) ||
+                            (lowerTag === "script" && child.value.includes("<!--")))) {
+                        unsupported(child, `<${lowerTag}> text containing its end tag`);
+                    }
                     childShapes.push({ text: child.value, children: [] });
                     hasHoistedText = true;
-                    childMarkup += escapeStaticText(child.value);
+                    childMarkup += rawText ? child.value : escapeStaticText(child.value);
                     return;
                 }
                 childShapes.push({ children: [] });
                 bindings.push({ path: childPath, value: value(child) });
                 childMarkup += " ";
             });
-            if (voidTags.has(tag.value) && children.length) {
+            if (isVoid && children.length) {
                 unsupported(node, `children on void element ${tag.value}`);
             }
             return {
-                markup: voidTags.has(tag.value)
+                markup: isVoid
                     ? `<${tag.value}${attributes}>`
                     : `<${tag.value}${attributes}>${childMarkup}</${tag.value}>`,
                 shape: { tag: tag.value, children: childShapes },
@@ -273,8 +291,7 @@ export async function compileClient(source, { entries, filename }) {
             markup = renderSkeleton(returned.argument, true);
         }
         catch (error) {
-            if (!hasHoistedText ||
-                !(error instanceof UnsupportedClientSource)) {
+            if (!hasHoistedText || !(error instanceof UnsupportedClientSource)) {
                 throw error;
             }
             bindings.length = 0;
@@ -314,36 +331,68 @@ ${[...setup, ...assignments].join("\n")}
     magic.appendLeft(firstStatement.start, `${prelude.join("\n")}\n`);
     return magic.toString();
 }
-const tags = new Set(("a abbr address article aside audio b bdi bdo blockquote button canvas caption cite code " +
-    "colgroup data datalist dd del details dfn dialog div dl dt em fieldset figcaption figure " +
-    "footer form h1 h2 h3 h4 h5 h6 header hgroup i ins kbd label legend li main map mark menu " +
-    "meter nav object ol optgroup option output p picture pre progress q rp rt ruby s samp " +
-    "search section select slot small span strong sub summary sup table tbody td th thead " +
-    "tfoot time tr u ul var video").split(" "));
+// Any HTML, SVG, MathML, or custom element name. <plaintext> can never be closed.
+const elementName = /^[a-zA-Z][a-zA-Z0-9._:-]*$/;
+function isElementTag(tag) {
+    return (typeof tag === "string" &&
+        elementName.test(tag) &&
+        tag.toLowerCase() !== "plaintext");
+}
 const voidTags = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
+// Raw text children serialize verbatim; escapable raw text (RCDATA) children are escaped.
+const rawTextTags = new Set("script style xmp iframe noembed noframes".split(" "));
+const escapableRawTextTags = new Set(["textarea", "title"]);
+const leadingNewlineTags = new Set(["pre", "listing", "textarea"]);
+const svgHTMLPoints = new Set(["foreignobject", "desc", "title"]);
+const mathTextPoints = new Set(["mi", "mo", "mn", "ms", "mtext"]);
+function elementNamespace(scope, tag) {
+    if (scope === "mathAnnotation")
+        return tag === "svg" ? "svg" : "math";
+    if (scope === "mathText" && (tag === "mglyph" || tag === "malignmark")) {
+        return "math";
+    }
+    if (scope === "svg" || scope === "math")
+        return scope;
+    return tag === "svg" || tag === "math" ? tag : "html";
+}
+function childMarkupScope(namespace, tag, props) {
+    if (namespace === "svg" && svgHTMLPoints.has(tag))
+        return "html";
+    if (namespace !== "math")
+        return namespace;
+    if (mathTextPoints.has(tag))
+        return "mathText";
+    if (tag !== "annotation-xml")
+        return "math";
+    if (props?.type === "ObjectExpression") {
+        const encoding = props.properties.findLast((prop) => prop.type === "SpreadElement" ||
+            (prop.key.type === "Identifier" && prop.key.name === "encoding") ||
+            (prop.key.type === "Literal" && prop.key.value === "encoding"));
+        if (encoding?.type === "Property" &&
+            encoding.value.type === "Literal" &&
+            typeof encoding.value.value === "string") {
+            const type = encoding.value.value.toLowerCase();
+            if (type === "text/html" || type === "application/xhtml+xml")
+                return "html";
+        }
+    }
+    return "mathAnnotation";
+}
+// Attributes the HTML parser case-adjusts in SVG and MathML (HTML spec, "adjust SVG/MathML attributes").
+const foreignCamelAttrs = new Set(("attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits " +
+    "diffuseConstant edgeMode filterUnits glyphRef gradientTransform gradientUnits " +
+    "kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust " +
+    "limitingConeAngle markerHeight markerUnits markerWidth maskContentUnits maskUnits " +
+    "numOctaves pathLength patternContentUnits patternTransform patternUnits pointsAtX " +
+    "pointsAtY pointsAtZ preserveAlpha preserveAspectRatio primitiveUnits refX refY " +
+    "repeatCount repeatDur requiredExtensions requiredFeatures specularConstant " +
+    "specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale " +
+    "systemLanguage tableValues targetX targetY textLength viewBox viewTarget " +
+    "xChannelSelector yChannelSelector zoomAndPan definitionURL").split(" "));
+const attributeName = /^[^\s"'>/=\u0000-\u001f\u007f-\u009f]+$/;
 const booleanAttrs = ("allowfullscreen alpha async autofocus autoplay checked controls default defer disabled " +
     "formnovalidate inert ismap itemscope loop multiple muted nomodule novalidate " +
     "open playsinline readonly required reversed selected").split(" ");
-const reflectedAttrs = {
-    a: ["href", "rel", "target"],
-    audio: ["src"],
-    button: ["name"],
-    embed: ["src", "type"],
-    form: ["action", "name", "target"],
-    img: ["alt", "src"],
-    input: [
-        "autocomplete",
-        "autocapitalize",
-        "autocorrect",
-        "name",
-        "placeholder",
-    ],
-    link: ["href", "rel"],
-    meta: ["content", "name"],
-    select: ["name"],
-    source: ["src", "type"],
-    video: ["src"],
-};
 const commonAttrs = Object.fromEntries([
     ...booleanAttrs.map((name) => [name, "boolean"]),
     ["class", "attribute"],
@@ -355,12 +404,30 @@ const commonAttrs = Object.fromEntries([
     ["role", "non-nullish"],
     ["slot", "non-nullish"],
 ]);
-const elementAttrs = Object.fromEntries([
-    ...Object.entries(reflectedAttrs).flatMap(([tag, names]) => names.map((name) => [`${tag}.${name}`, "property"])),
-    ["button.type", "button-type"],
-    ["input.type", "input-type"],
-    ["slot.name", "non-nullish"],
-    ["video.poster", "non-nullish"],
+const reflected = (...names) => Object.fromEntries(names.map((name) => [name, "property"]));
+const elementAttrs = new Map([
+    ["a", reflected("href", "rel", "target")],
+    ["audio", reflected("src")],
+    ["button", { ...reflected("name"), type: "button-type" }],
+    ["embed", reflected("src", "type")],
+    ["form", reflected("action", "name", "target")],
+    ["img", reflected("alt", "src")],
+    [
+        "input",
+        {
+            ...reflected("autocomplete", "autocapitalize", "autocorrect", "name", "placeholder"),
+            type: "input-type",
+            value: null,
+        },
+    ],
+    ["link", reflected("href", "rel")],
+    ["meta", reflected("content", "name")],
+    ["option", reflected("value")],
+    ["select", { ...reflected("name"), value: null }],
+    ["slot", { name: "non-nullish" }],
+    ["source", reflected("src", "type")],
+    ["textarea", { value: null }],
+    ["video", { ...reflected("src"), poster: "non-nullish" }],
 ]);
 const buttonTypes = ["button", "submit", "reset"];
 const dataAriaAttr = /^(?:data|aria)-[a-z][a-z0-9-]*$/;
@@ -371,14 +438,24 @@ const shadowFlags = new Set([
     "shadowrootdelegatesfocus",
     "shadowrootserializable",
 ]);
-function attrKind(tag, name) {
+// input.defaultValue reflects the value attribute; input.value is live form state.
+const serializedAttr = (tag, name, foreign) => !foreign && name === "defaultValue" && tag === "input" ? "value" : name;
+function attrKind(tag, name, foreign) {
+    if (serializedAttr(tag, name, foreign) !== name)
+        return "property";
     if (Object.hasOwn(commonAttrs, name))
         return commonAttrs[name];
     if (dataAriaAttr.test(name))
         return "attribute";
-    const key = `${tag}.${name}`;
-    if (Object.hasOwn(elementAttrs, key))
-        return elementAttrs[key];
+    const kinds = !foreign && elementAttrs.get(tag);
+    if (kinds && Object.hasOwn(kinds, name))
+        return kinds[name] ?? undefined;
+    if (!attributeName.test(name) ||
+        eventAttr.test(name) ||
+        (name !== name.toLowerCase() && !(foreign && foreignCamelAttrs.has(name)))) {
+        return undefined;
+    }
+    return "attribute";
 }
 const customTag = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/;
 const namePattern = /^[a-zA-Z_]\w*$/;
@@ -492,21 +569,26 @@ const helpers = {
 }`,
         needs: ["$string", "$escapeAttribute"],
     },
+    $foreignCamelAttrs: {
+        code: `const $foreignCamelAttrs = /^(?:${[...foreignCamelAttrs].join("|")})$/;`,
+    },
     $attributes: {
         code: `const $commonAttrs = ${JSON.stringify(commonAttrs)};
-const $elementAttrs = ${JSON.stringify(elementAttrs)};
 const $eventAttr = ${eventAttr};
 const $dataAriaAttr = ${dataAriaAttr};
-function $attributes(tag, props) {
+const $attributeName = ${attributeName};
+function $attributes(props, kinds, foreignNames) {
   let html = "";
   for (const name of Object.keys(props)) {
     const value = props[name];
     if ($eventAttr.test(name)) continue;
-    const key = tag + "." + name;
     const kind = Object.hasOwn($commonAttrs, name) ? $commonAttrs[name]
       : $dataAriaAttr.test(name) ? "attribute"
-      : Object.hasOwn($elementAttrs, key) ? $elementAttrs[key]
-      : null;
+      : kinds && Object.hasOwn(kinds, name) ? kinds[name]
+      : $attributeName.test(name) &&
+          (name === name.toLowerCase() || foreignNames?.test(name))
+        ? "attribute"
+        : null;
     if (!kind) throw new TypeError("Unsupported compiled Hydro SSR attribute " + name);
     html += $attribute(name, value, kind);
   }
@@ -514,6 +596,14 @@ function $attributes(tag, props) {
 }
 `,
         needs: ["$attribute"],
+    },
+    $rawText: {
+        code: `function $rawText(tag, text) {
+  if (text.toLowerCase().includes("</" + tag) || (tag === "script" && text.includes("<!--"))) {
+    throw new TypeError("Compiled Hydro SSR <" + tag + "> text cannot contain its end tag");
+  }
+  return text;
+}`,
     },
     $childMarkup: {
         code: `function $childMarkup(value) {
@@ -594,6 +684,13 @@ function escapeStaticText(value) {
 function escapeStaticAttribute(value) {
     return value.replace(attrPattern, (character) => entities[character]);
 }
+function propertyKey(key) {
+    return key.type === "Identifier"
+        ? key.name
+        : key.type === "Literal" && typeof key.value === "string"
+            ? key.value
+            : undefined;
+}
 function joinMarkup(pieces) {
     const terms = [];
     let text = "";
@@ -631,6 +728,7 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
     const componentImports = new Set();
     const helperImports = new Set();
     const jsxFileNames = new Set();
+    const spreadKinds = new Map();
     let importedFactory;
     function unsupported(node, reason) {
         const position = node && getLineInfo(source, node.start);
@@ -644,6 +742,40 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             }
         }
         return joinMarkup(pieces);
+    }
+    function appendMarkup(pieces, target, indent) {
+        const statements = [];
+        let run = [];
+        const flush = () => {
+            if (run.length)
+                statements.push(`${indent}${target} += ${joinMarkup(run)};`);
+            run = [];
+        };
+        for (const piece of pieces) {
+            if (typeof piece !== "string" && piece.append) {
+                flush();
+                statements.push(piece.append(target, indent));
+            }
+            else
+                run.push(piece);
+        }
+        flush();
+        return statements.join("\n");
+    }
+    // Mapped lists at statement level append to one accumulator instead of returning IIFE results.
+    function returnMarkup(pieces) {
+        const value = concatenate(pieces);
+        const loop = (piece) => typeof piece !== "string" && !!piece.append;
+        const first = pieces.findIndex(loop);
+        if (first < 0)
+            return `  return ${value};`;
+        const last = pieces.findLastIndex(loop);
+        const tail = pieces.slice(last + 1);
+        return [
+            `  let $out = ${joinMarkup(pieces.slice(0, first))};`,
+            appendMarkup(pieces.slice(first, last + 1), "$out", "  "),
+            tail.length ? `  return $out + ${joinMarkup(tail)};` : "  return $out;",
+        ].join("\n");
     }
     function branchCode(emit, node, context) {
         const pieces = [];
@@ -681,11 +813,8 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                 if (prop.type !== "Property" || prop.computed) {
                     unsupported(prop, "destructured prop");
                 }
-                const key = prop.key.type === "Identifier"
-                    ? prop.key.name
-                    : prop.key.type === "Literal" && typeof prop.key.value === "string"
-                        ? prop.key.value
-                        : unsupported(prop.key, "destructured prop name");
+                const key = propertyKey(prop.key) ??
+                    unsupported(prop.key, "destructured prop name");
                 const value = dataBinding(prop.value, names, childBindings);
                 if (key === "children" && prop.value.type === "Identifier") {
                     childBindings?.add(prop.value.name);
@@ -951,6 +1080,14 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             namePattern.test(node.property.name)) {
             return `${valueCode(node.object, context)}.${node.property.name}`;
         }
+        if (node.type === "MemberExpression" &&
+            node.computed &&
+            !node.optional &&
+            node.property.type === "Literal" &&
+            Number.isSafeInteger(node.property.value) &&
+            node.property.value >= 0) {
+            return `${valueCode(node.object, context)}[${node.property.value}]`;
+        }
         return unsupported(node, "data expression");
     }
     function escape(node, context, attribute = false) {
@@ -964,17 +1101,14 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             code: `${attribute ? "$escapeAttribute" : "$escape"}(${valueCode(node, context)})`,
         };
     }
-    function attributes(tag, props, context, out) {
-        if (tag !== "template" &&
-            props?.type === "Literal" &&
-            props.value === null) {
+    function attributes(tag, props, context, out, shadow = false, foreign = false) {
+        if (!shadow && props?.type === "Literal" && props.value === null) {
             return;
         }
         if (props?.type !== "ObjectExpression") {
             unsupported(props, "attributes");
         }
-        const hasSpread = tag !== "template" &&
-            props.properties.some((prop) => prop.type === "SpreadElement");
+        const hasSpread = !shadow && props.properties.some((prop) => prop.type === "SpreadElement");
         const spreadProperties = [];
         const seen = new Set();
         for (const prop of props.properties) {
@@ -997,20 +1131,20 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                 unsupported(prop, "attribute name");
             if (isJSXMetadata(name, prop.value))
                 continue;
-            if (tag !== "template" && eventAttr.test(name)) {
+            if (!shadow && eventAttr.test(name)) {
                 if (prop.value.type !== "ArrowFunctionExpression" &&
                     prop.value.type !== "FunctionExpression") {
                     valueCode(prop.value, context);
                 }
                 continue;
             }
-            const kind = tag === "template"
+            const kind = shadow
                 ? name === "shadowrootmode" && isString(prop.value, "open")
                     ? "property"
                     : shadowFlags.has(name)
                         ? "boolean"
                         : undefined
-                : attrKind(tag, name);
+                : attrKind(tag, name, foreign);
             if (!kind || (!hasSpread && seen.has(name))) {
                 unsupported(prop, `attribute ${name}`);
             }
@@ -1026,6 +1160,10 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                     prop.value.value !== prop.value.value.toLowerCase())) {
                 unsupported(prop.value, "input.type (expected a lowercase string)");
             }
+            const attr = serializedAttr(tag, name, foreign);
+            if (hasSpread && attr !== name) {
+                unsupported(prop, `attribute ${name} with an object spread`);
+            }
             if (hasSpread) {
                 spreadProperties.push(`${JSON.stringify(name)}: ${valueCode(prop.value, context)}`);
                 continue;
@@ -1038,14 +1176,14 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                         out.push(' hidden="until-found"');
                     }
                     else if (prop.value.value)
-                        out.push(` ${name}=""`);
+                        out.push(` ${attr}=""`);
                     continue;
                 }
-                out.push(` ${name}="`, escape(prop.value, context, true), '"');
+                out.push(` ${attr}="`, escape(prop.value, context, true), '"');
                 continue;
             }
             const literal = primitive(prop.value, context.bindings);
-            const html = literal && staticAttribute(name, kind, literal.value);
+            const html = literal && staticAttribute(attr, kind, literal.value);
             if (html !== undefined) {
                 if (html)
                     out.push(html);
@@ -1054,26 +1192,38 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             const value = valueCode(prop.value, context);
             // Inline the $attribute() branch these kinds take, so the name merges into the static markup.
             if (kind === "property") {
-                out.push(` ${name}="`, { code: `$escapeAttribute(${value})` }, '"');
+                out.push(` ${attr}="`, { code: `$escapeAttribute(${value})` }, '"');
             }
             else if (kind === "attribute") {
                 out.push({
-                    code: `$optionalAttribute(${JSON.stringify(` ${name}="`)}, ${value})`,
+                    code: `$optionalAttribute(${JSON.stringify(` ${attr}="`)}, ${value})`,
                 });
             }
             else {
                 out.push({
-                    code: `$attribute(${JSON.stringify(name)}, ${value}, ${JSON.stringify(kind)})`,
+                    code: `$attribute(${JSON.stringify(attr)}, ${value}, ${JSON.stringify(kind)})`,
                 });
             }
         }
-        if (tag === "template" && !seen.has("shadowrootmode")) {
+        if (shadow && !seen.has("shadowrootmode")) {
             unsupported(props, 'shadow template attributes (expected shadowrootmode: "open")');
         }
         if (!hasSpread)
             return;
+        let rules = "";
+        if (foreign) {
+            rules = ", void 0, $foreignCamelAttrs";
+        }
+        else if (elementAttrs.has(tag)) {
+            let name = spreadKinds.get(tag);
+            if (!name) {
+                name = `$spreadKinds${spreadKinds.size}`;
+                spreadKinds.set(tag, name);
+            }
+            rules = `, ${name}`;
+        }
         out.push({
-            code: `$attributes(${JSON.stringify(tag)}, { ${spreadProperties.join(", ")} })`,
+            code: `$attributes({ ${spreadProperties.join(", ")} }${rules})`,
         });
     }
     function conditional(node, context, emit, out) {
@@ -1106,10 +1256,10 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             out.push({ code: `$children(${valueCode(node, context)})` });
         }
         else {
-            out.push({ code: mappedChildren(node, context, childCode) });
+            out.push(mappedMarkup(node, context));
         }
     }
-    function mappedChildren(node, context, emit, asArray = false) {
+    function mappedCallback(node, context) {
         if (!isMapCall(node) || node.arguments.length !== 1) {
             unsupported(node, "child list");
         }
@@ -1123,23 +1273,52 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
         }
         const items = valueCode(node.callee.object, context);
         const bindings = new Set(context.bindings);
-        const params = callback.params.map((param) => dataBinding(param, bindings));
-        const value = emit(callback.body, { ...context, bindings });
-        const [item, index] = params;
-        const indexBinding = index ? ` const ${index} = $index;` : "";
-        const append = asArray ? `$result.push(${value});` : `$result += ${value};`;
+        const [item, index] = callback.params.map((param) => dataBinding(param, bindings));
+        return {
+            items,
+            body: callback.body,
+            scope: { ...context, bindings },
+            bind: `const ${item} = $items[$index];${index ? ` const ${index} = $index;` : ""}`,
+        };
+    }
+    const denseError = 'throw new TypeError("Compiled Hydro SSR child lists must be dense arrays");';
+    function mappedMarkup(node, context) {
+        const { items, body, scope, bind } = mappedCallback(node, context);
+        const pieces = [];
+        child(body, scope, pieces);
+        return {
+            code: mappedLoop(items, bind, `$result += ${concatenate(pieces)};`, false),
+            append: (target, indent) => [
+                `${indent}{`,
+                `${indent}  const $items = ${items};`,
+                `${indent}  if (!$isArray($items)) ${denseError}`,
+                `${indent}  const $length = $items.length;`,
+                `${indent}  for (let $index = 0; $index < $length; $index++) {`,
+                `${indent}    if (!($index in $items)) ${denseError}`,
+                `${indent}    ${bind}`,
+                appendMarkup(pieces, target, `${indent}    `),
+                `${indent}  }`,
+                `${indent}}`,
+            ].join("\n"),
+        };
+    }
+    function mappedLoop(items, bind, append, asArray) {
         return `(() => {
     const $items = ${items};
-    if (!$isArray($items)) throw new TypeError("Compiled Hydro SSR child lists must be dense arrays");
+    if (!$isArray($items)) ${denseError}
     let $result = ${asArray ? "[]" : '""'};
     const $length = $items.length;
     for (let $index = 0; $index < $length; $index++) {
-      if (!($index in $items)) throw new TypeError("Compiled Hydro SSR child lists must be dense arrays");
-      const ${item} = $items[$index];${indexBinding}
+      if (!($index in $items)) ${denseError}
+      ${bind}
       ${append}
     }
     return $result;
   })()`;
+    }
+    function mappedChildren(node, context) {
+        const { items, body, scope, bind } = mappedCallback(node, context);
+        return mappedLoop(items, bind, `$result.push(${jsxChild(body, scope)});`, true);
     }
     function jsxProps(props, context, children) {
         if (!props || (props.type === "Literal" && props.value === null)) {
@@ -1158,11 +1337,8 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                 prop.kind !== "init") {
                 unsupported(prop, "JSX component prop");
             }
-            const key = prop.key.type === "Identifier"
-                ? prop.key.name
-                : prop.key.type === "Literal" && typeof prop.key.value === "string"
-                    ? prop.key.value
-                    : unsupported(prop.key, "JSX component prop name");
+            const key = propertyKey(prop.key) ??
+                unsupported(prop.key, "JSX component prop name");
             if (key === "__proto__")
                 unsupported(prop.key, "JSX component prop name");
             return isJSXMetadata(key, prop.value)
@@ -1174,6 +1350,49 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             `children: ${jsxChildren(children, context)}`,
         ].join(", ")} }`;
     }
+    // Positional only when the call evaluates exactly the callee's keys in its order, so nothing is skipped or reordered.
+    function positionalArgs(props, context, children, keys) {
+        const values = [];
+        const sequence = [];
+        if (props && !(props.type === "Literal" && props.value === null)) {
+            if (props.type !== "ObjectExpression")
+                return;
+            for (const prop of props.properties) {
+                if (prop.type !== "Property" ||
+                    prop.computed ||
+                    prop.method ||
+                    prop.kind !== "init") {
+                    return;
+                }
+                const key = propertyKey(prop.key);
+                if (key === undefined)
+                    return;
+                if (isJSXMetadata(key, prop.value))
+                    continue;
+                sequence.push(key);
+                values.push(prop.value);
+            }
+        }
+        const takesChildren = keys.includes("children");
+        if (takesChildren)
+            sequence.push("children");
+        else if (children.length)
+            return;
+        if (sequence.length !== keys.length ||
+            sequence.some((key, index) => key !== keys[index])) {
+            return;
+        }
+        const args = values.map((value) => valueCode(value, context));
+        if (takesChildren)
+            args.push(jsxChildren(children, context));
+        return args;
+    }
+    function propsRenderer(renderer) {
+        if (!renderer.positional)
+            return renderer.name;
+        renderer.wrapped = true;
+        return `${renderer.name}$props`;
+    }
     function jsxChild(node, context) {
         if (node.type === "ConditionalExpression") {
             return `(${valueCode(node.test, context)} ? ${jsxChild(node.consequent, context)} : ${jsxChild(node.alternate, context)})`;
@@ -1182,7 +1401,7 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             return jsxChildren(node.elements.map((item) => item ?? unsupported(node, "sparse child list")), context);
         }
         if (isMapCall(node))
-            return mappedChildren(node, context, jsxChild, true);
+            return mappedChildren(node, context);
         if (node.type === "CallExpression" &&
             !(node.callee.type === "Identifier" &&
                 helperImports.has(node.callee.name) &&
@@ -1236,7 +1455,7 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                 unsupported(node, "shadow template (expected the first child of a custom-element host)");
             }
             out.push("<template");
-            attributes("template", props, context, out);
+            attributes("template", props, context, out, true);
             out.push(">");
             for (const item of children)
                 child(item, context, out);
@@ -1285,34 +1504,79 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
                     });
                     return;
                 }
-                if (component(tag.name, node).length > 1) {
+                const renderer = component(tag.name, node, context.scope);
+                if (renderer.params.length > 1) {
                     unsupported(node, "JSX component arity");
                 }
+                const args = renderer.positional &&
+                    positionalArgs(props, context, children, renderer.positional);
                 out.push({
-                    code: `$render_${tag.name}(${jsxProps(props, context, children)})`,
+                    code: args
+                        ? `${renderer.name}(${args.join(", ")})`
+                        : `${propsRenderer(renderer)}(${jsxProps(props, context, children)})`,
                 });
                 return;
             }
-            if (tag?.type !== "Literal" ||
-                typeof tag.value !== "string" ||
-                (!tags.has(tag.value) &&
-                    !voidTags.has(tag.value) &&
-                    !customTag.test(tag.value))) {
+            if (tag?.type !== "Literal" || !isElementTag(tag.value)) {
                 unsupported(node, "element tag");
             }
             const tagName = tag.value;
+            const lowerTag = tagName.toLowerCase();
+            const scope = context.scope ?? "html";
+            const namespace = elementNamespace(scope, lowerTag);
+            const inHTML = namespace === "html";
             out.push(`<${tagName}`);
-            attributes(tagName, props, context, out);
+            attributes(lowerTag, props, context, out, false, !inHTML);
             out.push(">");
-            if (voidTags.has(tagName)) {
+            if (inHTML && voidTags.has(lowerTag)) {
                 if (children.length) {
                     unsupported(node, `children on void element ${tagName}`);
                 }
                 return;
             }
-            const shadowHost = customTag.test(tagName);
-            for (let index = 0; index < children.length; index++) {
-                child(children[index], context, out, index === 0 && shadowHost, true);
+            if (inHTML && lowerTag === "template" && children.length) {
+                unsupported(node, "children on <template> (Hydro DOM backends do not move them into template content)");
+            }
+            const preserveLeadingNewline = inHTML && leadingNewlineTags.has(lowerTag);
+            const content = preserveLeadingNewline ? [] : out;
+            const raw = inHTML && rawTextTags.has(lowerTag);
+            if (raw || (inHTML && escapableRawTextTags.has(lowerTag))) {
+                const textPieces = raw ? [] : content;
+                for (const item of children) {
+                    textChild(item, context, textPieces, lowerTag, raw);
+                }
+                if (raw) {
+                    if (textPieces.every((piece) => typeof piece === "string")) {
+                        const text = textPieces.join("");
+                        if (text.toLowerCase().includes(`</${lowerTag}`) ||
+                            (lowerTag === "script" && text.includes("<!--"))) {
+                            unsupported(children.length === 1 ? children[0] : node, `<${lowerTag}> text containing its end tag`);
+                        }
+                        content.push(text);
+                    }
+                    else {
+                        content.push({
+                            code: `$rawText(${JSON.stringify(lowerTag)}, ${joinMarkup(textPieces)})`,
+                        });
+                    }
+                }
+            }
+            else {
+                const shadowHost = inHTML && customTag.test(tagName);
+                const childScope = childMarkupScope(namespace, lowerTag, props);
+                const childContext = childScope === scope ? context : { ...context, scope: childScope };
+                for (let index = 0; index < children.length; index++) {
+                    child(children[index], childContext, content, index === 0 && shadowHost, true);
+                }
+            }
+            if (preserveLeadingNewline) {
+                // The HTML parser drops one newline directly after these start tags.
+                const first = content.find((piece) => piece !== "");
+                if (first && (typeof first !== "string" || /^[\r\n]/.test(first))) {
+                    out.push("\n");
+                }
+                for (const piece of content)
+                    out.push(piece);
             }
             out.push(`</${tagName}>`);
             return;
@@ -1324,7 +1588,8 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             out.push({ code: `$childMarkup(${name}(${args.join(", ")}))` });
             return;
         }
-        const params = component(name, node);
+        const renderer = component(name, node, context.scope);
+        const { params } = renderer;
         if (params.length !== node.arguments.length) {
             unsupported(node, "component arity");
         }
@@ -1340,18 +1605,51 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             }
             return [];
         });
-        out.push({ code: `$render_${name}(${args.join(", ")})` });
+        out.push({ code: `${propsRenderer(renderer)}(${args.join(", ")})` });
     }
-    function component(name, reference) {
+    function textChild(node, context, out, tag, raw) {
+        if (node.type === "ConditionalExpression") {
+            return conditional(node, context, (branch, scope, branchOut) => textChild(branch, scope, branchOut, tag, raw), out);
+        }
+        if (node.type === "SpreadElement" ||
+            node.type === "ArrayExpression" ||
+            node.type === "AwaitExpression" ||
+            isMapCall(node) ||
+            (node.type === "Identifier" && context.childBindings?.has(node.name)) ||
+            (node.type === "CallExpression" &&
+                !(node.callee.type === "Identifier" &&
+                    helperImports.has(node.callee.name) &&
+                    !context.bindings.has(node.callee.name)))) {
+            unsupported(node, `child of <${tag}> (expected text)`);
+        }
+        if (!raw) {
+            out.push(escape(node, context));
+            return;
+        }
+        const literal = node.type === "Literal" && typeof node.value === "string"
+            ? { value: node.value }
+            : primitive(node, context.bindings);
+        if (literal) {
+            out.push(String(literal.value));
+            return;
+        }
+        out.push({
+            code: `$string(${valueCode(node, context)})`,
+        });
+    }
+    function component(name, reference, scope = "html") {
         const declaration = declarations.get(name);
         if (reference && declaration?.async) {
             unsupported(reference, "streaming child component");
         }
-        const existing = compiled.get(name);
+        let variants = compiled.get(name);
+        if (!variants)
+            compiled.set(name, (variants = new Map()));
+        const existing = variants.get(scope);
         if (existing === null)
             unsupported(reference, "recursive component");
         if (existing)
-            return existing.params;
+            return existing;
         const statements = declaration?.body.body;
         const returned = statements?.at(-1);
         if (!declaration ||
@@ -1383,6 +1681,7 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             template,
             stream: declaration.async,
             childBindings,
+            scope,
         };
         const locals = statements
             .slice(0, -1)
@@ -1395,35 +1694,69 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
         })
             .join("");
         const params = [...injected, ...values];
-        compiled.set(name, null);
+        variants.set(scope, null);
         const pieces = [];
         child(returned.argument, context, pieces);
         const result = declaration.async
             ? streamMarkup(pieces)
-            : `  return ${concatenate(pieces)};`;
-        const code = `${declaration.async ? "async function*" : "function"} $render_${name}(${values.join(", ")}) {\n${locals}${result}\n}`;
-        compiled.set(name, { params, code });
-        return params;
+            : returnMarkup(pieces);
+        const rendererName = `$render_${name}${scope === "html" ? "" : `$${scope}`}`;
+        const positional = importedFactory &&
+            !declaration.async &&
+            values.length === 1 &&
+            !entries.some((entry) => (exported.get(entry) ?? entry) === name)
+            ? positionalProps(declaration.params[0])
+            : undefined;
+        const code = `${declaration.async ? "async function*" : "function"} ${rendererName}(${(positional?.locals ?? values).join(", ")}) {\n${locals}${result}\n}`;
+        const renderer = { name: rendererName, params, code };
+        if (positional) {
+            renderer.positional = positional.keys;
+            renderer.wrapper = `function ${rendererName}$props(${values[0]}) {\n  return ${rendererName}(${positional.locals.join(", ")});\n}`;
+        }
+        variants.set(scope, renderer);
+        return renderer;
+    }
+    function positionalProps(pattern) {
+        if (pattern.type !== "ObjectPattern")
+            return;
+        const keys = [];
+        const locals = [];
+        for (const prop of pattern.properties) {
+            if (prop.type !== "Property" || prop.value.type !== "Identifier")
+                return;
+            const key = propertyKey(prop.key);
+            if (key === undefined || key === "__proto__" || keys.includes(key)) {
+                return;
+            }
+            keys.push(key);
+            locals.push(prop.value.name);
+        }
+        return { keys, locals };
     }
     const selected = entries.map((name) => {
         if (onlyExports && !exported.has(name)) {
             throw new SyntaxError(`${filename ?? "Hydro SSR"}: ${name} is not an exported component`);
         }
-        const local = exported.get(name) ?? name;
-        component(local);
-        return { local: `$render_${local}`, name };
+        const renderer = component(exported.get(name) ?? name);
+        return { local: renderer.name, name };
     });
     const magic = new MagicString(source, { filename });
+    const renderedCode = [];
     let end = 0;
     for (const statement of body) {
         magic.remove(end, statement.start);
         end = statement.end;
         const node = declarationOf(statement);
-        const renderer = node?.type === "FunctionDeclaration" &&
+        const variants = node?.type === "FunctionDeclaration" &&
             node.id &&
             compiled.get(node.id.name);
-        if (renderer)
-            magic.overwrite(statement.start, end, `${renderer.code}\n\n`);
+        if (variants) {
+            const code = Array.from(variants.values(), (renderer) => renderer.wrapped
+                ? `${renderer.code}\n\n${renderer.wrapper}`
+                : renderer.code).join("\n\n");
+            renderedCode.push(code);
+            magic.overwrite(statement.start, end, `${code}\n\n`);
+        }
         else if (constants.has(statement)) {
             magic.overwrite(statement.start, end, `${constants.get(statement)}\n`);
         }
@@ -1433,10 +1766,10 @@ export function compileSSRModule(source, { entries, filename, dataHelpers }, { j
             magic.remove(statement.start, end);
     }
     magic.remove(end, source.length);
-    const prelude = runtimePrelude([
-        ...constants.values(),
-        ...Array.from(compiled.values(), (entry) => entry?.code ?? ""),
-    ]);
+    const prelude = [
+        runtimePrelude([...constants.values(), ...renderedCode]),
+        ...Array.from(spreadKinds, ([tag, name]) => `const ${name} = ${JSON.stringify(elementAttrs.get(tag))};\n`),
+    ].join("");
     if (prelude)
         magic.prepend(`${prelude}\n`);
     for (const local of new Set(selected.map((entry) => entry.local))) {

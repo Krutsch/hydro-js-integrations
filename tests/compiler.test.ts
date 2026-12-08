@@ -268,6 +268,103 @@ it("compiles Vite-transpiled TSX with local components, fragments, and mapped ch
   await expectDOMParity(transpiled, "Example", views, output, "import");
 });
 
+it("appends statement-level lists and passes matching internal props positionally", async () => {
+  const filename = "grid.tsx";
+  const { code: transpiled } = await transformWithOxc(
+    `
+    import { h } from "hydro-js";
+    function Cell({ label, index }) {
+      return <span data-index={index}>{label}</span>;
+    }
+    function Box({ title, children }) {
+      return <section title={title}>{children}</section>;
+    }
+    function Note({ text }) {
+      return <em>{text}</em>;
+    }
+    export function Leaf({ text }) {
+      return <b>{text}</b>;
+    }
+    export function Grid({ rows, note, empty }) {
+      return <main>
+        {rows.map((row, rowIndex) => <ul data-row={rowIndex}>{row.map((label, index) => <li><Cell label={label} index={index} /></li>)}</ul>)}
+        {empty ? <p>empty</p> : rows.map((row) => <i>{row.length}</i>)}
+        <Box title={note}>{rows.map((row) => <u>{row[0]}</u>)}</Box>
+        <Note text={note} extra={note} />
+        <Cell index={-1} label={note} />
+        {Note({ text: note })}
+        <Leaf text={note} />
+      </main>;
+    }
+  `,
+    filename,
+    { jsx: { runtime: "classic", pragma: "h", pragmaFrag: "h" } },
+  );
+  const code = compileSSR(transpiled, { entries: ["Grid", "Leaf"], filename });
+  expect(code).toContain("function $render_Cell(label, index)");
+  expect(code).toContain("$render_Cell(label, index)");
+  expect(code).toContain("function $render_Box(title, children)");
+  expect(code).not.toContain("$render_Box$props");
+  expect(code).toContain('$render_Cell$props({ "index": ');
+  expect(code).toContain('$render_Note$props({ "text": note, "extra": note');
+  expect(code).toContain('function $render_Leaf({ "text": text })');
+  expect(code).toContain('$render_Leaf({ "text": note, children: [] })');
+  expect(code).toContain("let $out = ");
+  const { Grid }: { Grid: (view: unknown) => string } = await loadModule(code);
+  const views = [
+    { rows: [["A & B", "C"], ["<D>"]], note: "N < 1", empty: false },
+    { rows: [], note: "", empty: true },
+  ];
+  const output = views.map(Grid);
+  expect(output).toEqual([
+    '<main><ul data-row="0"><li><span data-index="0">A &amp; B</span></li><li><span data-index="1">C</span></li></ul><ul data-row="1"><li><span data-index="0">&lt;D&gt;</span></li></ul><i>2</i><i>1</i><section title="N &lt; 1"><u>A &amp; B</u><u>&lt;D&gt;</u></section><em>N &lt; 1</em><span data-index="-1">N &lt; 1</span><em>N &lt; 1</em><b>N &lt; 1</b></main>',
+    '<main><p>empty</p><section title=""></section><em></em><span data-index="-1"></span><em></em><b></b></main>',
+  ]);
+  expect(() => Grid({ rows: [["A"], Array(1)], note: "" })).toThrow(
+    /must be dense arrays/,
+  );
+  expect(() => Grid({ rows: [["A"], "B"], note: "" })).toThrow(
+    /must be dense arrays/,
+  );
+  await expectDOMParity(transpiled, "Grid", views, output, "import");
+});
+
+it("evaluates internal component props in source order for positional and object calls", async () => {
+  const { Order } = await loadModule(
+    compileSSR(
+      `
+    import { h } from "hydro-js";
+    function Pair({ a, b }) {
+      return h("p", null, a, b);
+    }
+    export function Order({ view }) {
+      return h("div", null,
+        h(Pair, { a: view.a, b: view.b }),
+        h(Pair, { b: view.b, a: view.a }),
+        h(Pair, { a: view.a, b: view.b, c: view.c }),
+        h(Pair, { a: view.a, b: view.b }, view.c),
+        h(Pair, { ...view.spread }),
+        Pair({ a: view.a, b: view.b }),
+      );
+    }
+  `,
+      { entries: ["Order"] },
+    ),
+  );
+  const reads: string[] = [];
+  const view = Object.fromEntries(
+    Object.entries({ a: "A", b: "B", c: "C", spread: { a: "S", b: "T" } }).map(
+      ([key, value]) => [key, { get: () => (reads.push(key), value) }],
+    ),
+  );
+  expect(Order({ view: Object.defineProperties({}, view) })).toBe(
+    "<div><p>AB</p><p>AB</p><p>AB</p><p>AB</p><p>ST</p><p>AB</p></div>",
+  );
+  expect(reads).toEqual(
+    ["a", "b", "b", "a", "a", "b", "c", "a", "b", "c", "spread", "a", "b"],
+  );
+});
+
 it("emits standalone HTML with the same structure as the Hydro DOM path", async () => {
   const code = compileSSR(source, options);
   const compiled = await loadModule(code);
@@ -376,7 +473,7 @@ it("keeps Hydro's primitive text and distinguishes attributes from reflected pro
 
 it("preserves source locations in compiler errors without parser locations", () => {
   expect(() =>
-    compileSSR('function Example(h) {\r\n  return h("unknown", null);\r\n}', {
+    compileSSR('function Example(h) {\r\n  return h("plaintext", null);\r\n}', {
       entries: ["Example"],
       filename: "example.ts",
     }),
@@ -462,6 +559,17 @@ it("preserves button types in literal, dynamic, and spread attributes", async ()
   ).toThrow(/button\.type \(expected button, submit, or reset\)/);
 });
 
+it("does not shadow source bindings when rendering spread attributes", async () => {
+  const code = compileSSR(
+    `const Set = "heading";
+    export function Example(h, attrs) { return h("p", { ...attrs }, Set); }`,
+    { entries: ["Example"] },
+  );
+  expect(code).not.toContain("$foreignCamelAttrs");
+  const { Example } = await loadModule(code);
+  expect(Example({ title: "intro" })).toBe('<p title="intro">heading</p>');
+});
+
 it("merges attribute spreads and omits event props from the HTML", async () => {
   const input = `
     export function Example(h, props) {
@@ -487,9 +595,17 @@ it("merges attribute spreads and omits event props from the HTML", async () => {
   expect(Example({ ...view, attrs: { ...attrs, onClick: "ignored" } })).toBe(
     markup,
   );
+  expect(
+    Example({
+      attrs: { style: "color: red;", colspan: 2 },
+      className: "chosen",
+    }),
+  ).toBe(
+    '<button class="chosen" style="color: red;" colspan="2">Open</button>',
+  );
   expect(() =>
-    Example({ attrs: { style: "color:red" }, className: "chosen" }),
-  ).toThrow(/unsupported.*attribute style/i);
+    Example({ attrs: { tabIndex: 0 }, className: "chosen" }),
+  ).toThrow(/unsupported.*attribute tabIndex/i);
   expect(() =>
     Example({ attrs: { "data-invalid name": "value" }, className: "chosen" }),
   ).toThrow(/unsupported.*attribute/i);
@@ -781,8 +897,272 @@ it("flattens nested array literals in child lists", async () => {
   );
 });
 
+it("compiles SVG, raw text, RCDATA, and generic attributes for any element", async () => {
+  const input = `
+    import { h } from "hydro-js";
+    export function Example({ fill, css, label, note, span }) {
+      return h("section", { tabindex: "0", "data-x": label },
+        h("style", null, css),
+        h("svg", { viewBox: "0 0 20 20", width: 20, "aria-hidden": "true" },
+          h("path", { d: "M0 0L20 20", fill }),
+          h("foreignObject", { width: "10" }, h("span", null, label)),
+        ),
+        h("table", null, h("tbody", null, h("tr", null, h("td", { colspan: span, style: "color: red;" }, label)))),
+        h("textarea", { rows: 2 }, note),
+        h("pre", null, note),
+        h("template", { id: "empty" }),
+        h("rsjs-island", { "data-island": "cart" }, h("i", null, "x")),
+      );
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const views = [
+    {
+      fill: "gold",
+      css: "a > b { color: red }",
+      label: "<x & y>",
+      note: "line",
+      span: 2,
+    },
+    { fill: "none", css: "", label: "plain", note: "text", span: null },
+  ];
+  const output = views.map(Example);
+  expect(output[0]).toBe(
+    '<section tabindex="0" data-x="&lt;x &amp; y&gt;"><style>a > b { color: red }</style>' +
+      '<svg viewBox="0 0 20 20" width="20" aria-hidden="true"><path d="M0 0L20 20" fill="gold"></path>' +
+      '<foreignObject width="10"><span>&lt;x &amp; y&gt;</span></foreignObject></svg>' +
+      '<table><tbody><tr><td colspan="2" style="color: red;">&lt;x &amp; y&gt;</td></tr></tbody></table>' +
+      '<textarea rows="2">\nline</textarea><pre>\nline</pre><template id="empty"></template>' +
+      '<rsjs-island data-island="cart"><i>x</i></rsjs-island></section>',
+  );
+  expect(output[1]).toContain('<td style="color: red;">plain</td>');
+  await expectDOMParity(input, "Example", views, output, "import");
+  // The HTML parser drops one leading newline in textarea and pre, so it is doubled.
+  expect(Example({ ...views[0], note: "\nline" })).toContain(
+    '<textarea rows="2">\n\nline</textarea><pre>\n\nline</pre>',
+  );
+  expect(() => Example({ ...views[0], css: "</style><script>" })).toThrow(
+    /<style> text cannot contain its end tag/,
+  );
+});
+
+it("escapes foreign text while preserving HTML raw text at integration points", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `import { h } from "hydro-js";
+      function Style({ css }) { return h("style", null, css); }
+      export function Example({ css, attrs }) {
+        return h("section", null,
+          h("svg", { ...attrs }, h("style", null, css), h(Style, { css }),
+            h("foreignObject", null, h(Style, { css }))),
+          h("math", null,
+            h("annotation-xml", { encoding: "text/html" }, h("style", null, css))));
+      }`,
+      { entries: ["Example"] },
+    ),
+  );
+  const css = '.caption::after { content: "&amp; <"; }';
+  const result = JSDOM.fragment(
+    Example({ css, attrs: { viewBox: "0 0 20 20" } }),
+  );
+  expect(result.querySelector("svg")?.getAttribute("viewBox")).toBe(
+    "0 0 20 20",
+  );
+  expect(
+    Array.from(result.querySelectorAll("style"), (element) => [
+      element.namespaceURI,
+      element.textContent,
+    ]),
+  ).toEqual([
+    ["http://www.w3.org/2000/svg", css],
+    ["http://www.w3.org/2000/svg", css],
+    ["http://www.w3.org/1999/xhtml", css],
+    ["http://www.w3.org/1999/xhtml", css],
+  ]);
+});
+
+it("validates joined raw text across child boundaries", async () => {
+  const entries = ["Example"];
+  for (const body of [
+    'h("style", null, "</STY", "LE>")',
+    'h("script", null, "<!", "--")',
+  ]) {
+    expect(() =>
+      compileSSR(`export function Example(h) { return ${body}; }`, { entries }),
+    ).toThrow(/text containing its end tag/);
+  }
+  const { Example } = await loadModule(
+    compileSSR(
+      `export function Example(h, { suffix }) {
+        return h("style", null, "a > b { color: red }", suffix);
+      }`,
+      { entries },
+    ),
+  );
+  expect(Example({ suffix: " /* ok */" })).toBe(
+    "<style>a > b { color: red } /* ok */</style>",
+  );
+  const { Example: Split } = await loadModule(
+    compileSSR(
+      `export function Example(h, { start, end }) {
+        return h("style", null, start, end);
+      }`,
+      { entries },
+    ),
+  );
+  expect(() => Split({ start: "</sty", end: "le>" })).toThrow(
+    /<style> text cannot contain its end tag/,
+  );
+});
+
+it("preserves the first emitted newline after empty children", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `export function Example(h, { prefix }) {
+        return h("div", null,
+          h("pre", null, h({ children: [] }), "\\npre"),
+          h("listing", null, prefix, "\\nlisting"),
+          h("textarea", null, "", "\\ntextarea"));
+      }`,
+      { entries: ["Example"] },
+    ),
+  );
+  const result = JSDOM.fragment(Example({ prefix: "" }));
+  expect(
+    Array.from(
+      result.querySelectorAll("pre, listing, textarea"),
+      (element) => element.textContent,
+    ),
+  ).toEqual(["\npre", "\nlisting", "\ntextarea"]);
+});
+
+it("reflects nullish option values in literal, dynamic, and spread props", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `export function Example(h, { value, attrs }) {
+        return h("form", null,
+          h("select", { name: "choice", multiple: true },
+            h("option", { value: null, selected: true }, "Static"),
+            h("option", { value, selected: true }, "Dynamic"),
+            h("option", { ...attrs, selected: true }, "Spread")));
+      }`,
+      { entries: ["Example"] },
+    ),
+  );
+  const { window } = new JSDOM(
+    Example({ value: undefined, attrs: { value: null } }),
+  );
+  const form = window.document.querySelector("form")!;
+  expect(new window.FormData(form).getAll("choice")).toEqual([
+    "null",
+    "undefined",
+    "null",
+  ]);
+});
+
+it("rejects live form values in props supplied by a spread", async () => {
+  const { Example } = await loadModule(
+    compileSSR(
+      `export function Example(h, attrs) { return h("input", { ...attrs }); }`,
+      { entries: ["Example"] },
+    ),
+  );
+  expect(Example({ name: "choice" })).toBe('<input name="choice">');
+  expect(() => Example({ value: "text" })).toThrow(
+    /Unsupported compiled Hydro SSR attribute value/,
+  );
+});
+
+it("serializes input defaultValue and reads literal array indexes", async () => {
+  const input = `
+    import { h } from "hydro-js";
+    export function Example({ texts, groups }) {
+      return h("form", null,
+        h("input", { name: "q", defaultValue: texts[0] }),
+        h("ul", null, ...groups[1].map((item) => h("li", null, item.texts[0]))),
+      );
+    }
+  `;
+  const { Example } = await loadModule(
+    compileSSR(input, { entries: ["Example"] }),
+  );
+  const views = [
+    {
+      texts: ['a "b"'],
+      groups: [[], [{ texts: ["one"] }, { texts: ["two"] }]],
+    },
+  ];
+  const output = views.map(Example);
+  expect(output[0]).toBe(
+    '<form><input name="q" value="a &quot;b&quot;"><ul><li>one</li><li>two</li></ul></form>',
+  );
+  await expectDOMParity(input, "Example", views, output, "import");
+  expect(() =>
+    compileSSR(
+      'export function Example(h, { texts, i }) { return h("p", null, texts[i]); }',
+      { entries: ["Example"] },
+    ),
+  ).toThrow(/unsupported data expression/);
+});
+
+it("compiles document-level elements with escaped titles", async () => {
+  const { Page } = await loadModule(
+    compileSSR(
+      `
+        import { h } from "hydro-js";
+        export function Page({ title }) {
+          return h("html", { lang: "en" },
+            h("head", null, h("meta", { charset: "utf-8" }), h("title", null, title)),
+            h("body", null, h("main", null, title)),
+          );
+        }
+      `,
+      { entries: ["Page"] },
+    ),
+  );
+  expect(Page({ title: "</title>&" })).toBe(
+    '<html lang="en"><head><meta charset="utf-8"><title>&lt;/title&gt;&amp;</title></head>' +
+      "<body><main>&lt;/title&gt;&amp;</main></body></html>",
+  );
+});
+
 it.each([
-  [source.replace('h("h2"', 'h("script"'), /unsupported element tag/],
+  [source.replace('h("h2"', 'h("plaintext"'), /unsupported element tag/],
+  [source.replace('h("h2"', 'h("1h"'), /unsupported element tag/],
+  [
+    source.replace(
+      'h("h2", null, product.name)',
+      'h("style", null, h("b", null))',
+    ),
+    /unsupported child of <style> \(expected text\)/,
+  ],
+  [
+    source.replace(
+      'h("h2", null, product.name)',
+      'h("script", null, "</SCRIPT>")',
+    ),
+    /unsupported <script> text containing its end tag/,
+  ],
+  [
+    source.replace(
+      'h("h2", null, product.name)',
+      'h("textarea", { value: product.name })',
+    ),
+    /unsupported attribute value/,
+  ],
+  [
+    source.replace("title: product.name", "tabIndex: product.name"),
+    /unsupported attribute tabIndex/,
+  ],
+  [
+    source.replace(
+      'h("h2", null, product.name)',
+      'h("template", null, product.name)',
+    ),
+    /unsupported children on <template>/,
+  ],
   [
     source.replace("title: product.name", "onclick: product.effects()"),
     /unsupported data expression/,

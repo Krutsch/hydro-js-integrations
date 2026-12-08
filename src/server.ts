@@ -6,8 +6,7 @@ import type { JSDOM } from "jsdom";
 
 export type Renderer = "happy-dom" | "jsdom" | "linkedom";
 export type RendererOptions =
-  | ConstructorParameters<typeof Window>[0]
-  | ConstructorParameters<typeof JSDOM>;
+  ConstructorParameters<typeof Window>[0] | ConstructorParameters<typeof JSDOM>;
 
 export type ServerDOMOptions = { requireSerializableShadowRoots?: boolean } & (
   | {
