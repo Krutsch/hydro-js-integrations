@@ -25,16 +25,16 @@
     "npm:@opentelemetry/api@^1.9.0": "1.10.0",
     "npm:@preact/signals@^2.5.1": "2.9.4_preact@10.29.8",
     "npm:astro@^7.4.14": "7.4.14_esbuild@0.25.12",
-    "npm:bausteine@1.4.5": "1.4.5_hydro-js@2.3.1",
-    "npm:bausteine@^1.4.5": "1.4.5_hydro-js@2.3.1",
+    "npm:bausteine@1.4.5": "1.4.5_hydro-js@2.3.3",
+    "npm:bausteine@^1.4.5": "1.4.5_hydro-js@2.3.3",
     "npm:esbuild-wasm@~0.25.11": "0.25.12",
     "npm:esbuild@0.25.7": "0.25.7",
     "npm:esbuild@~0.25.5": "0.25.12",
     "npm:happy-dom@^21.0.4": "21.0.4",
-    "npm:hydro-js-integrations@1.0.5": "1.0.5_hydro-js@2.3.1",
-    "npm:hydro-js-integrations@^1.0.5": "1.0.5_hydro-js@2.3.1",
-    "npm:hydro-js@2.3.1": "2.3.1",
-    "npm:hydro-js@^2.3.1": "2.3.0",
+    "npm:hydro-js-integrations@1.0.5": "1.0.5_hydro-js@2.3.3",
+    "npm:hydro-js-integrations@^1.0.5": "1.0.5_hydro-js@2.3.3",
+    "npm:hydro-js@2.3.3": "2.3.3",
+    "npm:hydro-js@^2.3.3": "2.3.3",
     "npm:jsdom@^31.0.1": "31.0.1",
     "npm:next@^16.5.0": "16.5.0_@opentelemetry+api@1.10.0_react@19.3.1_react-dom@19.3.1",
     "npm:preact-render-to-string@^6.6.3": "6.8.2_preact@10.29.8",
@@ -1301,7 +1301,7 @@
       "integrity": "sha512-yjL/sZCpbpL0ocwmrUe1YFUelyMcifcByF4UYCBDyubFXQRs3lUjo9VoPKdjoFFhmzLAAGNJb1GBBCQJ6B4eyg==",
       "bin": true
     },
-    "bausteine@1.4.5_hydro-js@2.3.1": {
+    "bausteine@1.4.5_hydro-js@2.3.3": {
       "integrity": "sha512-Abao25pqKsK+nayhW/sA9gICcqH+uvy+BUNIBThGJ71FC1n+y8tutA9df2a5v6NirOm/LZGl60hV/MDCId9ZYw==",
       "dependencies": [
         "@webreflection/custom-elements-builtin",
@@ -1678,7 +1678,7 @@
     "http-cache-semantics@4.3.0": {
       "integrity": "sha512-M5t5LlJpS1UHMjvwRQVdFHvPISGeLAxNcrWuJkeGh0KxsqCHZ1O3NXZU/8x7cD0BDcGW8kapxMKTvwlqrNkHkA=="
     },
-    "hydro-js-integrations@1.0.5_hydro-js@2.3.1": {
+    "hydro-js-integrations@1.0.5_hydro-js@2.3.3": {
       "integrity": "sha512-hJXLp2DnT9BNWH/1BL3wu/nPdgxkZ0DJIQVENkKhlOkHfZ+PyFeloUdMoDXq6XhJZcI4S4fe4xF/1sg5f8h3Ew==",
       "dependencies": [
         "es-module-lexer",
@@ -1688,8 +1688,8 @@
         "magic-string"
       ]
     },
-    "hydro-js@2.3.1": {
-      "integrity": "sha512-1QEuuHj5M7sJh96avcGvHiDVWqkpzBHJObXSytlRBohvyxVQ+28QTNz8hocylkBiV+io1gJ4mQv4v8CKR0/Uyg=="
+    "hydro-js@2.3.3": {
+      "integrity": "sha512-SIzMbuol67+dsbBn0AaBoYdQb4IlvMRfU+BRMA/J3bhlpHpwfIAgkdqmEJ+VK4UgQfRaRUuaCrMb7tLUiLNQVg=="
     },
     "iron-webcrypto@1.2.1": {
       "integrity": "sha512-feOM6FaSr6rEABp/eDfVseKyTMDt+KGpeB35SkVn9Tyn0CqvVsY3EwI0v5i8nMHyJnzCIQf7nsy3p41TPkJZhg=="
@@ -2482,7 +2482,7 @@
       "jsr:@hono/hono@4.13.23",
       "npm:bausteine@1.4.5",
       "npm:hydro-js-integrations@1.0.5",
-      "npm:hydro-js@2.3.1",
+      "npm:hydro-js@2.3.3",
       "npm:preact@^10.29.1"
     ],
     "packageJson": {
@@ -2491,7 +2491,7 @@
         "npm:bausteine@^1.4.5",
         "npm:happy-dom@^21.0.4",
         "npm:hydro-js-integrations@^1.0.5",
-        "npm:hydro-js@^2.3.1",
+        "npm:hydro-js@^2.3.3",
         "npm:jsdom@^31.0.1",
         "npm:next@^16.5.0",
         "npm:react-dom@^19.3.1",

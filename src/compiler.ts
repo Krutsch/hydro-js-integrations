@@ -855,6 +855,23 @@ function escapeStaticAttribute(value: string) {
   return value.replace(attrPattern, (character) => entities[character]);
 }
 
+const aboveLatin1 =
+  /[\u0100-\ud7ff\ue000-\uffff]|[\ud800-\udbff][\udc00-\udfff]/g;
+const latin1 = /[\u0000-\u00ff]/g;
+const scriptCharacter = /[\p{L}\p{M}\p{N}]/u;
+// V8 stores a string as two bytes per character once it holds any character above U+00FF, which
+// slows the flattening and UTF-8 encoding of the whole rendered page. Punctuation, symbols and
+// emoji in otherwise Latin-1 static text become numeric references, which parse to the same
+// text; text written in another script is left alone, where references would only add bytes.
+function keepOneByte(escaped: string) {
+  if (!/[^\u0000-\u00ff]/.test(escaped)) return escaped;
+  if (scriptCharacter.test(escaped.replace(latin1, ""))) return escaped;
+  return escaped.replace(
+    aboveLatin1,
+    (character) => `&#${character.codePointAt(0)};`,
+  );
+}
+
 function propertyKey(key: AnyNode) {
   return key.type === "Identifier"
     ? key.name
@@ -1353,9 +1370,11 @@ export function compileSSRModule(
 
   function escape(node: AnyNode, context: Context, attribute = false): Piece {
     if (node.type === "Literal" && typeof node.value === "string") {
-      return node.value.replace(
-        attribute ? attrPattern : textPattern,
-        (character) => entities[character],
+      return keepOneByte(
+        node.value.replace(
+          attribute ? attrPattern : textPattern,
+          (character) => entities[character],
+        ),
       );
     }
     const literal = primitive(node, context.bindings);

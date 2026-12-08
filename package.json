@@ -1,6 +1,6 @@
 {
   "name": "hydro-js-integrations",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Integrations for Vite and Astro, and more",
   "type": "module",
   "exports": {
@@ -73,7 +73,7 @@
     "@types/node": "^26.6.11",
     "astro": "^7.4.14",
     "bausteine": "^1.4.5",
-    "hydro-js": "^2.3.1",
+    "hydro-js": "^2.3.3",
     "next": "^16.5.0",
     "playwright": "^1.65.2",
     "react": "^19.3.1",

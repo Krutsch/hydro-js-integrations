@@ -2,14 +2,17 @@
   "nodeModulesDir": "none",
   "minimumDependencyAge": {
     "age": "P1D",
-    "exclude": ["npm:bausteine", "npm:hydro-js"]
+    "exclude": [
+      "npm:bausteine",
+      "npm:hydro-js"
+    ]
   },
   "imports": {
     "bausteine": "npm:bausteine@1.4.5",
     "fresh": "jsr:@fresh/core@2.3.3",
     "happy-dom": "npm:happy-dom@21.0.4",
     "hono": "jsr:@hono/hono@4.13.7",
-    "hydro-js": "npm:hydro-js@2.3.1",
+    "hydro-js": "npm:hydro-js@2.3.2",
     "hydro-js-integrations/server": "../../dist/server.js",
     "jsdom": "npm:jsdom@31.0.1",
     "linkedom": "npm:linkedom@0.18.15",

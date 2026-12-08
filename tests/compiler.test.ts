@@ -669,6 +669,78 @@ it("escapes from the first special character in text and attributes", async () =
   ]);
 });
 
+it("keeps rendered pages one-byte by referencing characters above Latin-1 in static literals", async () => {
+  const literals = {
+    ellipsis: "Filter products\u2026",
+    quotes: "\u201cquoted\u201d \u2014 caf\u00e9 \u00a9 \u00a0",
+    emoji: "Sale \u{1f600}!",
+    markup: "\u2026 <b> & \u2026",
+    cjk: "\u6f22\u5b57 \u2026",
+    cyrillic: "\u041f\u0440\u0438\u0432\u0435\u0442",
+    lone: "a\ud800b",
+    reserved: "\u2026 </style>",
+  };
+  const { Example } = await loadModule(
+    compileSSR(
+      `
+      export function Example(h) {
+        return h("main", { title: ${JSON.stringify(literals.ellipsis)} },
+          h("input", { placeholder: ${JSON.stringify(literals.markup)}, "data-emoji": ${JSON.stringify(literals.emoji)} }),
+          h("p", null, ${JSON.stringify(literals.quotes)}),
+          h("p", null, ${JSON.stringify(literals.emoji)}),
+          h("p", null, ${JSON.stringify(literals.markup)}),
+          h("p", { title: ${JSON.stringify(literals.cjk)} }, ${JSON.stringify(literals.cjk)}),
+          h("p", null, ${JSON.stringify(literals.cyrillic)}),
+          h("p", null, ${JSON.stringify(literals.lone)}),
+          h("title", null, ${JSON.stringify(literals.ellipsis)}),
+          h("textarea", null, ${JSON.stringify(literals.ellipsis)}),
+          h("style", null, ${JSON.stringify(literals.ellipsis)}),
+          h("script", null, ${JSON.stringify(literals.ellipsis)}),
+        );
+      }
+    `,
+      { entries: ["Example"] },
+    ),
+  );
+  const markup = Example();
+  expect(markup).toBe(
+    '<main title="Filter products&#8230;">' +
+      '<input placeholder="&#8230; &lt;b&gt; &amp; &#8230;" data-emoji="Sale &#128512;!">' +
+      "<p>&#8220;quoted&#8221; &#8212; caf\u00e9 \u00a9 &nbsp;</p>" +
+      "<p>Sale &#128512;!</p>" +
+      "<p>&#8230; &lt;b&gt; &amp; &#8230;</p>" +
+      `<p title="${literals.cjk}">${literals.cjk}</p>` +
+      `<p>${literals.cyrillic}</p>` +
+      "<p>a\ud800b</p>" +
+      "<title>Filter products&#8230;</title>" +
+      "<textarea>Filter products&#8230;</textarea>" +
+      "<style>Filter products\u2026</style>" +
+      "<script>Filter products\u2026</script></main>",
+  );
+
+  // The references and the literal characters parse to the same DOM.
+  const literal = markup.replace(/&#(\d+);/g, (_, code) =>
+    String.fromCodePoint(Number(code)),
+  );
+  expect(normalized(markup)).toBe(normalized(literal));
+  const document = JSDOM.fragment(markup);
+  expect(document.querySelector("input")?.getAttribute("placeholder")).toBe(
+    "\u2026 <b> & \u2026",
+  );
+  expect(document.querySelector("title")?.textContent).toBe(literals.ellipsis);
+  expect(document.querySelector("textarea")?.value).toBe(literals.ellipsis);
+
+  const { Plain } = await loadModule(
+    compileSSR(
+      `export function Plain(h) {
+        return h("p", { title: "Filter products\u2026" }, "Filter products\u2026", "caf\u00e9");
+      }`,
+      { entries: ["Plain"] },
+    ),
+  );
+  expect(/[^\u0000-\u00ff]/.test(Plain())).toBe(false);
+});
+
 it("renders dynamic content attributes and reflected properties like $attribute()", async () => {
   const input = `
     export function Example(h, props) {

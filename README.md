@@ -211,6 +211,14 @@ instead. Pass `template` after `h` if the component declares it.
 - Strings, numbers, booleans, `null`, and `undefined` follow Hydro's text
   coercion. In particular, `false` renders as text; use an empty string or an
   empty child list when nothing should render.
+- Static text and attribute literals that are otherwise Latin-1 (such as
+  `Filter products…`, curly quotes, dashes, or emoji) emit characters above
+  U+00FF as numeric references like `&#8230;`, which the HTML parser decodes to
+  the same text. V8 stores a string holding any such character as two bytes per
+  character, which slows flattening and UTF-8 encoding of the whole rendered
+  page; this keeps it one-byte. Literals that contain letters, marks, or digits
+  outside Latin-1 (for example CJK or Cyrillic text), raw-text elements, and
+  runtime values are emitted unchanged.
 - Static props and object spreads accept lowercase attribute names. On SVG
   and MathML elements they also accept the camelCase names the HTML parser
   adjusts (such as `viewBox`).
@@ -272,7 +280,8 @@ The existing Vite/Astro defaults are unchanged; this API does not implicitly
 enable client compilation.
 
 The compiler serializes static skeletons with the same HTML attribute and
-escaping rules as `compileSSR`. Literal string children are inlined into the
+escaping rules as `compileSSR`, except that it keeps characters above U+00FF
+literal. Literal string children are inlined into the
 template; text the HTML parser would change stays a runtime text binding. It
 then verifies the HTML parser preserves the expected tree and emits direct node
 paths and binding calls. Unlike SSR, events and reactive
