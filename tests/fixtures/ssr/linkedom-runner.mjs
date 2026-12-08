@@ -66,6 +66,16 @@ await withServerDOM(
       { fallbackText, fallbackElements: 0, svgLabel: svgLabelText },
     );
 
+    const link = document.createElementNS(svg.namespaceURI, "use");
+    link.setAttribute("x", "1");
+    link.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "#a & b");
+    link.setAttribute("data-quote", 'say "hi"');
+    node.replaceChildren(link);
+    assert.match(
+      serialize(node),
+      /^<use(?: x="1"| xlink:href="#a &amp; b"| data-quote="say &quot;hi&quot;"){3}><\/use>$/,
+    );
+
     const template = document.createElement("template");
     template.setAttribute("shadowrootmode", "open");
     const span = document.createElement("span");

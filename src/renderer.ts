@@ -37,9 +37,12 @@ const linkeDOMSerializerAdapter = {
   isDocumentTypeNode: (node): node is DocumentType => node.nodeType === 10,
   getTagName: (element) => element.localName,
   getNamespaceURI: (element) => element.namespaceURI as html.NS,
-  getChildNodes: (node) => Array.from(node.childNodes),
+  // LinkeDOM's NodeList and NamedNodeMap are already fresh Array subclasses,
+  // and its Attr nodes carry no `namespace`/`prefix`, so parse5 can read them
+  // directly instead of through per-node copies.
+  getChildNodes: (node) => node.childNodes as unknown as ChildNode[],
   getAttrList: (element) =>
-    Array.from(element.attributes, ({ name, value }) => ({ name, value })),
+    element.attributes as unknown as { name: string; value: string }[],
   getTemplateContent: (template) => template.content,
   getParentNode: (node) => node.parentNode,
   getTextNodeContent: (node) => node.data,

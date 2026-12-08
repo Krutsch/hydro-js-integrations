@@ -5,7 +5,7 @@ import {
   parse,
 } from "acorn";
 import MagicString from "magic-string";
-import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
+import type { DefaultTreeAdapterTypes } from "parse5";
 import { compiledSSRKey } from "./compiled-output.js";
 
 export interface CompileSSROptions {
@@ -30,6 +30,9 @@ export async function compileClient(
   if (!entries.length || new Set(entries).size !== entries.length) {
     throw new TypeError("Hydro client compilation requires unique entry names");
   }
+  // Only client skeleton validation needs the HTML parser; loading it here keeps
+  // it out of SSR-only processes, where its entity tables cost several MB of RSS.
+  const { parseFragment } = await import("parse5");
   const ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
   const magic = new MagicString(source);
   const factoryImports = ast.body.flatMap((statement) =>

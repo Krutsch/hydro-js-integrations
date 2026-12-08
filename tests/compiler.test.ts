@@ -1286,3 +1286,28 @@ it("requires explicit entries and includes the source location in diagnostics", 
     compileSSR(source, { ...options, entries: ["DOMOnly"] }),
   ).toThrow(/catalog\.mjs:\d+:\d+: unsupported child call/);
 });
+
+it("loads the HTML parser only when compiling for the client", async () => {
+  const runner = `
+    import { registerHooks } from "node:module";
+    const requested = [];
+    registerHooks({
+      resolve(specifier, context, next) {
+        requested.push(specifier);
+        return next(specifier, context);
+      },
+    });
+    const { compileSSR, compileClient } = await import("hydro-js-integrations/compiler");
+    const source = 'import { h } from "hydro-js"; export function Page() { return h("p", null, "x"); }';
+    compileSSR(source, { entries: ["Page"] });
+    const afterSSR = requested.includes("parse5");
+    await compileClient(source, { entries: ["Page"] });
+    console.log(JSON.stringify({ afterSSR, afterClient: requested.includes("parse5") }));
+  `;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ["--input-type=module", "-e", runner],
+    { cwd: new URL("../", import.meta.url), timeout: 10_000 },
+  );
+  expect(JSON.parse(stdout)).toEqual({ afterSSR: false, afterClient: true });
+});
